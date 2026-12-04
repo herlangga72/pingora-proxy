@@ -1,0 +1,507 @@
+use crate::config::{CertEntry, OAuthConfig, RouteEntry, UpstreamConfig, UpstreamStatus};
+use arc_swap::ArcSwap;
+use bytes::Bytes;
+use pingora::http::ResponseHeader;
+use pingora::prelude::*;
+use pingora::proxy::Session;
+use rust_embed::RustEmbed;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[derive(RustEmbed)]
+#[folder = "frontend/build/"]
+struct Assets;
+
+pub async fn send_response(
+    session: &mut Session,
+    status: u16,
+    content_type: &str,
+    body: impl Into<Bytes>,
+    extra_headers: &[(&'static str, &str)],
+) -> Result<bool> {
+    let body_bytes: Bytes = body.into();
+    let mut resp = ResponseHeader::build(status, None)?;
+    resp.insert_header("Content-Type", content_type.to_string())?;
+    resp.insert_header("Content-Length", body_bytes.len().to_string())?;
+    for (k, v) in extra_headers {
+        resp.insert_header(*k, v.to_string())?;
+    }
+    session.write_response_header(Box::new(resp), false).await?;
+    session.write_response_body(Some(body_bytes), true).await?;
+    Ok(true)
+}
+
+fn get_session_email(
+    oauth: &OAuthConfig,
+    users: &Arc<ArcSwap<FxHashSet<String>>>,
+    session: &Session,
+) -> Option<String> {
+    let cookie_hdr = session
+        .req_header()
+        .headers
+        .get("cookie")
+        .and_then(|v| v.to_str().ok())?;
+    let allowed = users.load();
+    for part in cookie_hdr.split(';') {
+        if let Some(val) = part.trim().strip_prefix("pingora_session=") {
+            return oauth.verify_session(val, &allowed);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_admin(
+    session: &mut Session,
+    routes: &Arc<ArcSwap<FxHashMap<String, UpstreamConfig>>>,
+    users: &Arc<ArcSwap<FxHashSet<String>>>,
+    statuses: &Arc<std::sync::Mutex<FxHashMap<String, UpstreamStatus>>>,
+    active_conns: &Arc<AtomicU64>,
+    total_reqs: &Arc<AtomicU64>,
+    uptime_secs: u64,
+    write_lock: &Mutex<()>,
+    routes_path: &PathBuf,
+    oauth: &OAuthConfig,
+    http_client: &reqwest::Client,
+) -> Result<bool> {
+    let path = session.req_header().uri.path().to_string();
+    let method = session.req_header().method.as_str().to_string();
+    let query = session.req_header().uri.query().unwrap_or("").to_string();
+
+    if path == "/auth/login" {
+        let state = oauth.sign_session("oauth_state");
+        let redirect_uri = format!("https://{}/auth/callback", oauth.admin_host);
+        let auth_url = format!(
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email&prompt=select_account&state={}",
+            urlencoding::encode(&oauth.client_id),
+            urlencoding::encode(&redirect_uri),
+            urlencoding::encode(&state),
+        );
+        let mut resp = ResponseHeader::build(302, None)?;
+        resp.insert_header("Location", auth_url)?;
+        resp.insert_header(
+            "Set-Cookie",
+            format!("pingora_state={}; Path=/auth/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=300", state),
+        )?;
+        resp.insert_header("Content-Length", "0")?;
+        session.write_response_header(Box::new(resp), true).await?;
+        return Ok(true);
+    }
+
+    if path == "/auth/callback" {
+        let code = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("code="))
+            .map(|v| urlencoding::decode(v).unwrap_or_default().into_owned())
+            .unwrap_or_default();
+        let state = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("state="))
+            .map(|v| urlencoding::decode(v).unwrap_or_default().into_owned())
+            .unwrap_or_default();
+
+        let state_cookie = session
+            .req_header()
+            .headers
+            .get("cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|c| c.split(';').find_map(|p| p.trim().strip_prefix("pingora_state=")))
+            .unwrap_or("");
+
+        if code.is_empty() || state.is_empty() || state != state_cookie {
+            return send_response(session, 400, "text/plain", "Invalid OAuth state or code", &[]).await;
+        }
+
+        let redirect_uri = format!("https://{}/auth/callback", oauth.admin_host);
+        let token_res = http_client
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[
+                ("code", code.as_str()),
+                ("client_id", oauth.client_id.as_str()),
+                ("client_secret", oauth.client_secret.as_str()),
+                ("redirect_uri", redirect_uri.as_str()),
+                ("grant_type", "authorization_code"),
+            ])
+            .send()
+            .await;
+
+        let token_json: serde_json::Value = match token_res {
+            Ok(r) => r.json().await.unwrap_or_default(),
+            Err(_) => {
+                return send_response(session, 502, "text/plain", "Failed to contact Google OAuth", &[]).await;
+            }
+        };
+
+        let access_token = token_json["access_token"].as_str().unwrap_or("");
+        if access_token.is_empty() {
+            return send_response(session, 401, "text/plain", "OAuth token exchange failed", &[]).await;
+        }
+
+        let user_res = http_client
+            .get("https://www.googleapis.com/oauth2/v2/userinfo")
+            .bearer_auth(access_token)
+            .send()
+            .await;
+
+        let user_json: serde_json::Value = match user_res {
+            Ok(r) => r.json().await.unwrap_or_default(),
+            Err(_) => {
+                return send_response(session, 502, "text/plain", "Failed to fetch Google userinfo", &[]).await;
+            }
+        };
+
+        let email = user_json["email"].as_str().unwrap_or("").to_lowercase();
+        if !users.load().contains(&email) {
+            return send_response(session, 403, "text/plain", format!("Access denied for {}", email), &[]).await;
+        }
+
+        let signed = oauth.sign_session(&email);
+        let cookie = format!(
+            "pingora_session={}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400",
+            signed
+        );
+        let mut resp = ResponseHeader::build(302, None)?;
+        resp.insert_header("Location", "/")?;
+        resp.insert_header("Set-Cookie", cookie)?;
+        resp.insert_header("Content-Length", "0")?;
+        session.write_response_header(Box::new(resp), true).await?;
+        return Ok(true);
+    }
+
+    if path == "/auth/logout" {
+        let mut resp = ResponseHeader::build(302, None)?;
+        resp.insert_header("Location", "/")?;
+        resp.insert_header(
+            "Set-Cookie",
+            "pingora_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        )?;
+        resp.insert_header("Content-Length", "0")?;
+        session.write_response_header(Box::new(resp), true).await?;
+        return Ok(true);
+    }
+
+    let Some(user_email) = get_session_email(oauth, users, session) else {
+        return send_response(session, 401, "text/html; charset=utf-8", LOGIN_HTML, &[]).await;
+    };
+
+    // Origin check for mutating API requests
+    if path.starts_with("/api/") && (method == "POST" || method == "DELETE") {
+        let expected_origin = format!("https://{}", oauth.admin_host);
+        if let Some(origin) = session.req_header().headers.get("origin").and_then(|v| v.to_str().ok()) {
+            if origin != expected_origin {
+                return send_response(session, 403, "text/plain", "Cross-origin request blocked", &[]).await;
+            }
+        }
+    }
+
+    if path == "/api/users" && method == "GET" {
+        let list: Vec<String> = users.load().iter().cloned().collect();
+        return send_response(session, 200, "application/json", serde_json::to_string(&list).unwrap_or_default(), &[]).await;
+    }
+
+    if path == "/api/users" && method == "POST" {
+        let mut body_buf = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body_buf.extend_from_slice(&chunk);
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
+            let email = val["email"].as_str().unwrap_or("").trim().to_lowercase();
+            if email.contains('@') {
+                let _lock = write_lock.lock().await;
+                let mut next = (**users.load()).clone();
+                next.insert(email);
+                if let Ok(json) = serde_json::to_string_pretty(&next) {
+                    let _ = std::fs::write("/etc/pingora-proxy/users.json", json);
+                }
+                users.store(Arc::new(next));
+                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+            }
+        }
+        return send_response(session, 400, "text/plain", "Invalid email", &[]).await;
+    }
+
+    if path == "/api/users" && method == "DELETE" {
+        let mut body_buf = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body_buf.extend_from_slice(&chunk);
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
+            let email = val["email"].as_str().unwrap_or("").trim().to_lowercase();
+            if email == user_email.to_lowercase() {
+                return send_response(session, 400, "text/plain", "Cannot remove yourself", &[]).await;
+            }
+            let _lock = write_lock.lock().await;
+            let mut next = (**users.load()).clone();
+            next.remove(&email);
+            if let Ok(json) = serde_json::to_string_pretty(&next) {
+                let _ = std::fs::write("/etc/pingora-proxy/users.json", json);
+            }
+            users.store(Arc::new(next));
+            return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+        }
+        return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+    }
+
+    if path == "/api/routes" && method == "GET" {
+        let guard = routes.load();
+        let json = serde_json::to_string(&**guard).unwrap_or_else(|_| "{}".to_string());
+        return send_response(session, 200, "application/json", json, &[]).await;
+    }
+
+    if path == "/api/routes" && method == "POST" {
+        let mut body_buf = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body_buf.extend_from_slice(&chunk);
+        }
+        if let Ok(mut entry) = serde_json::from_slice::<RouteEntry>(&body_buf) {
+            entry.upstream.addr = entry.upstream.addr.trim().to_string();
+            {
+                let _lock = write_lock.lock().await;
+                let mut next = (**routes.load()).clone();
+                next.insert(entry.host.trim().to_string(), entry.upstream);
+                routes.store(Arc::new(next));
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
+                let _ = std::fs::write(routes_path, json);
+            }
+            return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+        }
+        return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+    }
+
+    if path == "/api/routes" && method == "DELETE" {
+        let mut body_buf = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body_buf.extend_from_slice(&chunk);
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
+            if let Some(host) = val["host"].as_str() {
+                {
+                    let _lock = write_lock.lock().await;
+                    let mut next = (**routes.load()).clone();
+                    next.remove(host);
+                    routes.store(Arc::new(next));
+                }
+                if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
+                    let _ = std::fs::write(routes_path, json);
+                }
+                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+            }
+        }
+        return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+    }
+
+    if path == "/api/status" && method == "GET" {
+        let rss_mb = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map(|pages| (pages * 4096) as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        let heap_mb = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmData:"))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+            })
+            .map(|kb| kb / 1024.0)
+            .unwrap_or(0.0);
+        let upstreams_snapshot = statuses.lock().map(|g| g.clone()).unwrap_or_default();
+        let payload = serde_json::json!({
+            "rss_mb": (rss_mb * 10.0).round() / 10.0,
+            "heap_mb": (heap_mb * 10.0).round() / 10.0,
+            "active_conns": active_conns.load(Ordering::Relaxed),
+            "total_reqs": total_reqs.load(Ordering::Relaxed),
+            "uptime_secs": uptime_secs,
+            "upstreams": upstreams_snapshot
+        });
+        return send_response(session, 200, "application/json", payload.to_string(), &[]).await;
+    }
+
+    if path == "/api/routes/optimize" && method == "POST" {
+        let mut body_buf = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body_buf.extend_from_slice(&chunk);
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
+            if let Some(host) = val["host"].as_str() {
+                let _lock = write_lock.lock().await;
+                let mut next = (**routes.load()).clone();
+                if let Some(entry) = next.get_mut(host) {
+                    entry.protocol = "auto".to_string();
+                    routes.store(Arc::new(next));
+                    return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+                }
+            }
+        }
+        return send_response(session, 400, "text/plain", "Invalid host", &[]).await;
+    }
+
+    if path == "/api/certs/issue" && method == "POST" {
+        let mut body_buf = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body_buf.extend_from_slice(&chunk);
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
+            let domain = val["domain"].as_str().unwrap_or("").trim();
+            let email = val["email"].as_str().unwrap_or("").trim();
+            let dns_provider = val["dns_provider"].as_str().unwrap_or("").trim();
+            let dns_token = val["dns_token"].as_str().unwrap_or("").trim();
+            if domain.is_empty() || !email.contains('@') {
+                return send_response(session, 400, "text/plain", "Invalid domain or email", &[]).await;
+            }
+            let domain_owned = domain.to_string();
+            let email_owned = email.to_string();
+            let provider_owned = dns_provider.to_string();
+            let token_owned = dns_token.to_string();
+
+            let ok = tokio::task::spawn_blocking(move || {
+                if domain_owned.contains('*') {
+                    let creds_path = "/tmp/pingora-dns-creds.ini";
+                    let creds_body = match provider_owned.as_str() {
+                        "cloudflare" => format!("dns_cloudflare_api_token = {}\n", token_owned),
+                        "digitalocean" => format!("dns_digitalocean_token = {}\n", token_owned),
+                        _ => return false,
+                    };
+                    let _ = std::fs::write(creds_path, creds_body);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(creds_path, std::fs::Permissions::from_mode(0o600));
+                    }
+                    let plugin_flag = format!("--dns-{}", provider_owned);
+                    let creds_flag = format!("--dns-{}-credentials", provider_owned);
+                    let res = std::process::Command::new("certbot")
+                        .args([
+                            "certonly",
+                            &plugin_flag,
+                            &creds_flag,
+                            creds_path,
+                            "-d",
+                            &domain_owned,
+                            "-m",
+                            &email_owned,
+                            "--agree-tos",
+                            "--non-interactive",
+                        ])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    let _ = std::fs::remove_file(creds_path);
+                    res
+                } else {
+                    let _ = std::fs::create_dir_all("/var/www/certbot/.well-known/acme-challenge");
+                    std::process::Command::new("certbot")
+                        .args([
+                            "certonly",
+                            "--webroot",
+                            "-w",
+                            "/var/www/certbot",
+                            "-d",
+                            &domain_owned,
+                            "-m",
+                            &email_owned,
+                            "--agree-tos",
+                            "--non-interactive",
+                        ])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                }
+            })
+            .await
+            .unwrap_or(false);
+            if ok {
+                let clean = domain.trim_start_matches("*.");
+                let entry = CertEntry {
+                    pattern: domain.to_string(),
+                    cert_path: format!("/etc/letsencrypt/live/{}/fullchain.pem", clean),
+                    key_path: format!("/etc/letsencrypt/live/{}/privkey.pem", clean),
+                };
+                let mut certs: Vec<CertEntry> =
+                    std::fs::read_to_string("/etc/pingora-proxy/certs.json")
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+                certs.retain(|c| c.pattern != entry.pattern);
+                certs.push(entry);
+                if let Ok(json) = serde_json::to_string_pretty(&certs) {
+                    let _ = std::fs::write("/etc/pingora-proxy/certs.json", json);
+                }
+                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+            }
+            return send_response(session, 500, "text/plain", "certbot failed", &[]).await;
+        }
+        return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+    }
+
+    if path == "/api/certs" && method == "GET" {
+        let data = std::fs::read_to_string("/etc/pingora-proxy/certs.json")
+            .unwrap_or_else(|_| "[]".to_string());
+        return send_response(session, 200, "application/json", data, &[]).await;
+    }
+
+    if path == "/api/certs" && method == "POST" {
+        let mut body_buf = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body_buf.extend_from_slice(&chunk);
+        }
+        if let Ok(entry) = serde_json::from_slice::<CertEntry>(&body_buf) {
+            let mut certs: Vec<CertEntry> = std::fs::read_to_string("/etc/pingora-proxy/certs.json")
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            certs.retain(|c| c.pattern != entry.pattern);
+            certs.push(entry);
+            if let Ok(json) = serde_json::to_string_pretty(&certs) {
+                let _ = std::fs::write("/etc/pingora-proxy/certs.json", json);
+            }
+            return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+        }
+        return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+    }
+
+    if path == "/api/certs" && method == "DELETE" {
+        let mut body_buf = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body_buf.extend_from_slice(&chunk);
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
+            if let Some(pattern) = val["pattern"].as_str() {
+                let mut certs: Vec<CertEntry> =
+                    std::fs::read_to_string("/etc/pingora-proxy/certs.json")
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+                certs.retain(|c| c.pattern != pattern);
+                if let Ok(json) = serde_json::to_string_pretty(&certs) {
+                    let _ = std::fs::write("/etc/pingora-proxy/certs.json", json);
+                }
+                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+            }
+        }
+        return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+    }
+
+    let _ = user_email;
+    let asset_path = path.trim_start_matches('/');
+    let lookup = if asset_path.is_empty() { "index.html" } else { asset_path };
+    let file = Assets::get(lookup).or_else(|| Assets::get("index.html"));
+    match file {
+        Some(content) => {
+            let mime = mime_guess::from_path(lookup).first_or_octet_stream();
+            send_response(session, 200, mime.as_ref(), content.data.into_owned(), &[]).await
+        }
+        None => send_response(session, 404, "text/plain", "Not Found", &[]).await,
+    }
+}
+
+const LOGIN_HTML: &str = r#"<!DOCTYPE html><html><head><title>Pingora Admin</title>
+<style>body{font-family:system-ui;display:flex;justify-content:center;align-items:center;height:100vh;background:#0f172a;color:#f8fafc;margin:0}
+.card{background:#1e293b;padding:2rem;border-radius:12px;text-align:center;box-shadow:0 10px 25px rgba(0,0,0,.3)}
+a{display:inline-block;margin-top:1rem;padding:.75rem 1.5rem;background:#3b82f6;color:#fff;text-decoration:none;border-radius:8px;font-weight:600}</style></head>
+<body><div class="card"><h2>Pingora Proxy Admin</h2><p>Sign in with an authorized Google account.</p>
+<a href="/auth/login">Sign in with Google</a></div></body></html>"#;
