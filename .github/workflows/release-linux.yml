@@ -41,12 +41,22 @@ jobs:
           path: frontend/build
           key: frontend-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json', 'frontend/src/**', 'frontend/static/**', 'frontend/*.js', 'frontend/*.json') }}
 
-      - name: Install and build
+      - name: Cache frontend dependencies
+        id: node-modules-cache
+        uses: actions/cache@v4
+        with:
+          path: frontend/node_modules
+          key: frontend-node-modules-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}
+
+      - name: Install frontend dependencies
+        if: steps.frontend-cache.outputs.cache-hit != 'true' && steps.node-modules-cache.outputs.cache-hit != 'true'
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build frontend
         if: steps.frontend-cache.outputs.cache-hit != 'true'
         working-directory: frontend
-        run: |
-          npm ci
-          npm run build
+        run: npm run build
 
       - name: Upload frontend build
         uses: actions/upload-artifact@v4
@@ -115,10 +125,25 @@ jobs:
         if: matrix.cross
         run: cargo install cross --locked
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Set up sccache
+        if: ${{ !matrix.cross }}
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache cargo registry and tools
+        uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}
           workspaces: ". -> target"
+          # Native jobs use sccache for compiled objects, so only the registry
+          # and cargo tools need to be restored. Cross jobs still cache target.
+          cache-targets: ${{ matrix.cross }}
+
+      - name: Configure sccache
+        if: ${{ !matrix.cross }}
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
 
       - name: Build
         env:
