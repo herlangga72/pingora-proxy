@@ -87,7 +87,7 @@ All routes below require a valid admin session unless stated otherwise.
 | `POST` | `/api/terminal/input` | Send base64 input. |
 | `POST` | `/api/terminal/resize` | Resize the PTY. |
 | `GET` | `/api/terminal/output` | Read output from a cursor. |
-| `*` | `/api/manage/<rest>?node=<id>` | Proxy the same management APIs to a registered node. |
+| `*` | `/api/manage/<rest>?node=<id>` | SSH (when the node has an SSH user) or proxy to the node agent for Docker/terminal management. |
 | `*` | `/api/manage/<rest>?peer=<ip>` | Proxy to any WireGuard peer on port 18080. The peer must be in `wg show`; this is not a generic forward proxy. |
 
 Body size for admin API requests is capped at 1 MiB. Larger bodies return

@@ -1,7 +1,13 @@
+use crate::ssh::Target;
 use serde_json::{json, Value};
 use std::process::Command;
 
-fn run(args: &[&str]) -> Result<String, String> {
+fn run_for(remote: Option<&Target>, args: &[&str]) -> Result<String, String> {
+    if let Some(target) = remote {
+        let mut command = vec!["docker"];
+        command.extend_from_slice(args);
+        return target.run(&command);
+    }
     let output = Command::new("docker")
         .args(args)
         .output()
@@ -24,7 +30,18 @@ fn run(args: &[&str]) -> Result<String, String> {
 }
 
 pub fn list() -> Value {
-    match run(&["ps", "-a", "--no-trunc", "--format", "{{json .}}"]) {
+    list_for(None)
+}
+
+pub fn list_ssh(target: &Target) -> Value {
+    list_for(Some(target))
+}
+
+fn list_for(remote: Option<&Target>) -> Value {
+    match run_for(
+        remote,
+        &["ps", "-a", "--no-trunc", "--format", "{{json .}}"],
+    ) {
         Ok(output) => {
             let mut containers = Vec::new();
             for line in output.lines() {
@@ -53,6 +70,14 @@ pub fn list() -> Value {
 }
 
 pub fn action(value: &Value) -> Result<Value, String> {
+    action_for(None, value)
+}
+
+pub fn action_ssh(target: &Target, value: &Value) -> Result<Value, String> {
+    action_for(Some(target), value)
+}
+
+fn action_for(remote: Option<&Target>, value: &Value) -> Result<Value, String> {
     let id = value["id"].as_str().unwrap_or("").trim();
     let action = value["action"].as_str().unwrap_or("").trim();
     if !valid_target(id) {
@@ -61,17 +86,28 @@ pub fn action(value: &Value) -> Result<Value, String> {
     if !matches!(action, "start" | "stop" | "restart" | "pause" | "unpause") {
         return Err("unsupported docker action".to_string());
     }
-    let output = run(&[action, id])?;
+    let output = run_for(remote, &[action, id])?;
     Ok(json!({ "ok": true, "output": output }))
 }
 
 pub fn logs(value: &Value) -> Result<Value, String> {
+    logs_for(None, value)
+}
+
+pub fn logs_ssh(target: &Target, value: &Value) -> Result<Value, String> {
+    logs_for(Some(target), value)
+}
+
+fn logs_for(remote: Option<&Target>, value: &Value) -> Result<Value, String> {
     let id = value["id"].as_str().unwrap_or("").trim();
     if !valid_target(id) {
         return Err("invalid container id or name".to_string());
     }
     let tail = value["tail"].as_u64().unwrap_or(200).clamp(1, 2000);
-    let output = run(&["logs", "--timestamps", "--tail", &tail.to_string(), id])?;
+    let output = run_for(
+        remote,
+        &["logs", "--timestamps", "--tail", &tail.to_string(), id],
+    )?;
     let truncated = output.len() > 512 * 1024;
     let mut text = output;
     if truncated {

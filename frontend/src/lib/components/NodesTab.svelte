@@ -7,6 +7,8 @@
   let nodeHost = $state('');
   let nodeWgIp = $state('10.8.0.');
   let nodePort = $state(18080);
+  let nodeSshUser = $state('root');
+  let nodeSshPort = $state(22);
   let nodeInstall = $state('');
   let generatedWireguard = $state(null);
   let showNodeEditor = $state(false);
@@ -29,7 +31,9 @@
         name: nodeName.trim(),
         host: nodeHost.trim(),
         wg_ip: nodeWgIp.trim(),
-        port: Number(nodePort) || 18080
+        port: Number(nodePort) || 18080,
+        ssh_user: nodeSshUser.trim() || 'root',
+        ssh_port: Number(nodeSshPort) || 22
       })
     });
     if (!res.ok) {
@@ -101,9 +105,11 @@
     <input bind:value={nodeHost} placeholder="Public host (e.g. node2.example.com)" class="inp" />
     <input bind:value={nodeWgIp} placeholder="WireGuard IP" class="inp sm" />
     <input type="number" bind:value={nodePort} placeholder="Port" class="inp sm" />
+    <input bind:value={nodeSshUser} placeholder="SSH user" class="inp sm" />
+    <input type="number" bind:value={nodeSshPort} placeholder="SSH port" class="inp sm" />
     <button onclick={createNode} class="btn primary">Add Node</button>
   </div>
-  <div class="help" style="margin:-.6rem 0 1rem">Adding a node creates its WireGuard peer and a ready-to-use client config. The Pingora node app is optional: plain services are reached through the tunnel, while the app adds static serving and agent-based management.</div>
+  <div class="help" style="margin:-.6rem 0 1rem">Adding a node creates its WireGuard peer, installs the control-plane SSH key on the node, and returns a one-time enrollment command. Docker and terminal management then work over SSH without the Pingora agent. Set SSH user/port for the account the control plane should use.</div>
   {#if generatedWireguard}
     <div class="install-box" style="margin-bottom:1rem">
       <div class="install-head">
@@ -113,6 +119,7 @@
       <pre class="cmd log-pre">{generatedWireguard.one_liner}</pre>
       <div class="muted" style="margin-top:.4rem">
         Run this on the new node. The link works once, expires in one hour, and contains the private key.
+        It also installs the control-plane SSH key for <strong>{generatedWireguard.ssh_user || 'root'}</strong> on port {generatedWireguard.ssh_port || 22}.
         {#if generatedWireguard.metadata_file}Peer metadata: {generatedWireguard.metadata_file}.{/if}
       </div>
       <div class="install-head" style="margin-top:.6rem">

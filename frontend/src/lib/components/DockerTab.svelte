@@ -82,7 +82,7 @@
   <div class="toolbar toolbar-row">
     <div>
       <div class="section-title" style="margin:0">Docker containers</div>
-      <div class="help">Containers on this host through the Docker CLI. The list refreshes every 10 seconds.</div>
+      <div class="help">Containers on this host through the Docker CLI. Registered nodes with an SSH user use SSH; nodes without one use the Pingora agent. The list refreshes every 10 seconds.</div>
     </div>
     <div class="check-row" style="margin:0">
       <select bind:value={targetNode} onchange={switchTarget} class="inp sm">

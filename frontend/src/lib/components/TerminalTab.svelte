@@ -204,7 +204,7 @@
   <div class="toolbar toolbar-row">
     <div>
       <div class="section-title" style="margin:0">Server shell</div>
-      <div class="help">PTY-backed bash session. Control plane runs as root. Edge nodes and other WireGuard peers are reached over the tunnel on port 18080, so the peer must be running the Pingora node agent.</div>
+      <div class="help">PTY-backed shell. Control plane runs locally. Registered nodes with an SSH user open an SSH session over WireGuard; other nodes/peers use the Pingora agent on port 18080.</div>
     </div>
     <div class="check-row" style="margin:0">
       <select bind:value={targetNode} onchange={switchTarget} class="inp sm">

@@ -12,6 +12,7 @@ mod node_manage;
 mod nodes;
 mod obs;
 mod proxy;
+mod ssh;
 mod store;
 mod tasks;
 mod terminal;

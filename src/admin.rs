@@ -1,7 +1,7 @@
 use crate::config::{CertEntry, OAuthConfig, RouteEntry, UpstreamConfig, UpstreamStatus};
 use crate::nodes::{NodeMeta, NodeRegistry, NodeView};
 use crate::obs::search_connections;
-use crate::{docker, enroll, node_manage, terminal, wireguard};
+use crate::{docker, enroll, node_manage, ssh, terminal, wireguard};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
@@ -53,11 +53,10 @@ fn query_param(query: &str, name: &str) -> Option<String> {
 fn load_certs(db: Option<&crate::store::Db>) -> Vec<CertEntry> {
     if let Some(db) = db {
         if !db.certs_initialized().unwrap_or(false) {
-            let legacy: Vec<CertEntry> =
-                std::fs::read_to_string("/etc/pingora-proxy/certs.json")
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
+            let legacy: Vec<CertEntry> = std::fs::read_to_string("/etc/pingora-proxy/certs.json")
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
             if let Err(error) = db.save_certs(&legacy) {
                 log::error!("cannot migrate certs to sqlite: {error}");
             } else {
@@ -185,7 +184,10 @@ pub async fn handle_admin(
             script,
             &[
                 ("Cache-Control", "no-store"),
-                ("Content-Disposition", "attachment; filename=\"pingora-node.sh\""),
+                (
+                    "Content-Disposition",
+                    "attachment; filename=\"pingora-node.sh\"",
+                ),
             ],
         )
         .await;
@@ -677,6 +679,12 @@ pub async fn handle_admin(
             .unwrap_or("")
             .trim();
         let port = val["port"].as_u64().unwrap_or(18080) as u16;
+        let ssh_user = val["ssh_user"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("root");
+        let ssh_port = val["ssh_port"].as_u64().unwrap_or(22).clamp(1, 65535) as u16;
         if wg_ip.is_empty() {
             return send_response(session, 400, "text/plain", "wg_ip is required", &[]).await;
         }
@@ -700,6 +708,15 @@ pub async fn handle_admin(
             )
             .await;
         }
+        if !ssh::valid_user(ssh_user) {
+            return send_response(session, 400, "text/plain", "invalid SSH user", &[]).await;
+        }
+        let ssh_pubkey = match ssh::ensure_keypair() {
+            Ok(key) => key,
+            Err(error) => {
+                return send_response(session, 500, "text/plain", error, &[]).await;
+            }
+        };
         if wireguard::peer_links()
             .iter()
             .any(|link| link.wg_ip == wg_ip)
@@ -731,31 +748,32 @@ pub async fn handle_admin(
         let public_key = peer["public_key"].as_str().unwrap_or("").to_string();
         let private_key = peer["private_key"].as_str().unwrap_or("").to_string();
         let preshared_key = peer["preshared_key"].as_str().unwrap_or("").to_string();
-        let client_config = match wireguard::client_config(
-            &interface,
-            &private_key,
-            wg_ip,
-            &preshared_key,
-        ) {
-            Ok(config) => config,
-            Err(error) => {
-                let _ = wireguard::remove_peer(&serde_json::json!({
-                    "interface": interface,
-                    "public_key": public_key
-                }));
-                return send_response(session, 500, "text/plain", error, &[]).await;
-            }
-        };
+        let client_config =
+            match wireguard::client_config(&interface, &private_key, wg_ip, &preshared_key) {
+                Ok(config) => config,
+                Err(error) => {
+                    let _ = wireguard::remove_peer(&serde_json::json!({
+                        "interface": interface,
+                        "public_key": public_key
+                    }));
+                    return send_response(session, 500, "text/plain", error, &[]).await;
+                }
+            };
         let peer_name = if name.is_empty() { wg_ip } else { name };
         let metadata_file =
             wireguard::write_peer_metadata(&interface, peer_name, &public_key, &private_key)
                 .unwrap_or_default();
-        let (enroll_token, enroll_expires_unix) =
-            enroll::create(enroll::script(&client_config));
+        let (enroll_token, enroll_expires_unix) = enroll::create(enroll::script(
+            &client_config,
+            ssh_user,
+            ssh_port,
+            &ssh_pubkey,
+        ));
         let enroll_url = enroll::url(&oauth.admin_host, &enroll_token);
         let enroll_one_liner = enroll::one_liner(&oauth.admin_host, &enroll_token);
 
-        let Some((mut view, token)) = nodes.create(name, host, wg_ip, port) else {
+        let Some((mut view, token)) = nodes.create(name, host, wg_ip, port, ssh_user, ssh_port)
+        else {
             let _ = wireguard::remove_peer(&serde_json::json!({
                 "interface": interface,
                 "public_key": public_key
@@ -792,7 +810,9 @@ pub async fn handle_admin(
                 "url": enroll_url,
                 "one_liner": enroll_one_liner,
                 "expires_unix": enroll_expires_unix,
-                "single_use": true
+                "single_use": true,
+                "ssh_user": ssh_user,
+                "ssh_port": ssh_port
             }
         });
         return send_response(session, 200, "application/json", resp.to_string(), &[]).await;
@@ -819,10 +839,26 @@ pub async fn handle_admin(
         let host = val["host"].as_str().unwrap_or(&old.host).trim();
         let wg_ip = val["wg_ip"].as_str().unwrap_or(&old.wg_ip).trim();
         let port = val["port"].as_u64().unwrap_or(old.port as u64) as u16;
+        let ssh_user = val["ssh_user"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or(&old.ssh_user);
+        let ssh_port = val["ssh_port"]
+            .as_u64()
+            .unwrap_or(old.ssh_port as u64)
+            .clamp(1, 65535) as u16;
         if wg_ip.is_empty() {
             return send_response(session, 400, "text/plain", "wg_ip is required", &[]).await;
         }
-        let Some(view) = nodes.update(id, name, host, wg_ip, port) else {
+        if !ssh::valid_user(ssh_user) {
+            return send_response(session, 400, "text/plain", "invalid SSH user", &[]).await;
+        }
+        if !ssh_user.is_empty() {
+            if let Err(error) = ssh::ensure_keypair() {
+                return send_response(session, 500, "text/plain", error, &[]).await;
+            }
+        }
+        let Some(view) = nodes.update(id, name, host, wg_ip, port, ssh_user, ssh_port) else {
             return send_response(session, 404, "text/plain", "node not found", &[]).await;
         };
         if old.host != host || old.wg_ip != wg_ip || old.port != port {
@@ -915,8 +951,8 @@ pub async fn handle_admin(
                 Some((node.wg_interface.clone(), node.wg_public_key.clone()))
             } else {
                 wireguard::peer_links()
-                .into_iter()
-                .find(|link| link.wg_ip == node.wg_ip)
+                    .into_iter()
+                    .find(|link| link.wg_ip == node.wg_ip)
                     .map(|link| (link.interface, link.public_key))
             };
             if let Some((interface, public_key)) = enrolled {

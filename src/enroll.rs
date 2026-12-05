@@ -72,7 +72,12 @@ pub fn one_liner(admin_host: &str, token: &str) -> String {
     format!("curl -fsSL {} | sudo bash", url(admin_host, token))
 }
 
-pub fn script(client_config: &str) -> String {
+pub fn script(client_config: &str, ssh_user: &str, ssh_port: u16, ssh_pubkey: &str) -> String {
+    let ssh_user = if ssh_user.is_empty() {
+        "root"
+    } else {
+        ssh_user
+    };
     format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -107,8 +112,33 @@ else
     systemctl enable --now "wg-quick@$WG_INTERFACE"
 fi
 wg show "$WG_INTERFACE"
+
+SSH_USER="{ssh_user}"
+SSH_PORT={ssh_port}
+SSH_PUBKEY="{ssh_pubkey}"
+if id -u "$SSH_USER" >/dev/null 2>&1; then
+    SSH_HOME="$(getent passwd "$SSH_USER" | cut -d: -f6)"
+    install -d -m 700 "$SSH_HOME/.ssh"
+    touch "$SSH_HOME/.ssh/authorized_keys"
+    if ! grep -qxF "$SSH_PUBKEY" "$SSH_HOME/.ssh/authorized_keys"; then
+        printf '%s\n' "$SSH_PUBKEY" >>"$SSH_HOME/.ssh/authorized_keys"
+    fi
+    chmod 600 "$SSH_HOME/.ssh/authorized_keys"
+    chown -R "$SSH_USER:$(id -gn "$SSH_USER")" "$SSH_HOME/.ssh"
+    if [ "$SSH_USER" != "root" ] && getent group docker >/dev/null 2>&1; then
+        usermod -aG docker "$SSH_USER" || true
+    fi
+    systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd 2>/dev/null || true
+    echo "SSH access configured for $SSH_USER (control plane uses port $SSH_PORT)."
+else
+    echo "SSH user $SSH_USER does not exist; skipped SSH key setup." >&2
+fi
+
 echo "WireGuard enrollment complete."
 "#,
-        client_config = client_config
+        client_config = client_config,
+        ssh_user = ssh_user,
+        ssh_port = ssh_port,
+        ssh_pubkey = ssh_pubkey.replace('"', ""),
     )
 }

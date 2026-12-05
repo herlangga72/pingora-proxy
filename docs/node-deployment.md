@@ -66,11 +66,19 @@ What the one-time script does:
 3. Writes `/etc/wireguard/wg0.conf` with the generated private key, PSK,
    control-plane endpoint, and `10.8.0.0/20` allowed IPs.
 4. Enables and starts `wg-quick@wg0`.
-5. Prints `wg show wg0` and a completion message.
+5. Installs the control-plane SSH public key for the configured SSH user and
+   enables the SSH service.
+6. Adds a non-root SSH user to the `docker` group when that group exists.
+7. Prints `wg show wg0` and a completion message.
 
 The URL is valid for one hour and exactly one download. Reusing it returns
 `410 Gone`. The private key and PSK live only in that script; they are not
 returned by the admin API.
+
+The control plane keeps its SSH private key at
+`/etc/pingora-proxy/ssh/id_ed25519` (override with `SSH_KEY_FILE`). Docker and
+terminal actions on a registered node use SSH when the node record has an SSH
+user; otherwise they fall back to the Pingora node agent.
 
 After enrollment, the node is a normal WireGuard peer. Add routes in the
 control plane that point to its reachable services, for example:

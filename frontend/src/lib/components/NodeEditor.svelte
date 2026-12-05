@@ -10,6 +10,32 @@
   let showRouteEditor = $state(false);
   let editingRouteHost = $state('');
   let routeDraft = $state(blankRouteDraft());
+  let sshCheck = $state(null);
+  let sshChecking = $state(false);
+
+  async function testSsh() {
+    sshCheck = null;
+    sshChecking = true;
+    try {
+      const res = await fetch(`/api/manage/docker?node=${encodeURIComponent(draft.id)}`);
+      const text = await res.text();
+      if (!res.ok) {
+        sshCheck = { ok: false, message: text };
+      } else {
+        const data = JSON.parse(text);
+        if (data.available === false) {
+          sshCheck = { ok: false, message: data.error || 'Docker is not reachable over SSH' };
+          return;
+        }
+        const count = Array.isArray(data.containers) ? data.containers.length : 0;
+        sshCheck = { ok: true, message: `SSH and Docker reachable (${count} containers)` };
+      }
+    } catch (err) {
+      sshCheck = { ok: false, message: err.message };
+    } finally {
+      sshChecking = false;
+    }
+  }
 
   function applyRoutes(next) {
     nodeRoutes = next;
@@ -183,11 +209,21 @@
         <label class="field">Public host<input bind:value={draft.host} class="inp" placeholder="node2.example.com" /><span class="help">Hostname routed to this node. Changing it moves the public route and removes the old host route.</span></label>
         <label class="field">WireGuard IP<input bind:value={draft.wg_ip} class="inp" /><span class="help">Node address on the WireGuard backbone. The edge and health checks connect here.</span></label>
         <label class="field">Listener port<input type="number" bind:value={draft.port} class="inp" /><span class="help">Pingora listener port on that WireGuard address. The public route and monitoring targets use this port.</span></label>
+        <label class="field">SSH user<input bind:value={draft.ssh_user} class="inp" placeholder="root" /><span class="help">Account the control plane uses for SSH-backed Docker and terminal management. Leave empty to use the node agent instead.</span></label>
+        <label class="field">SSH port<input type="number" bind:value={draft.ssh_port} class="inp" placeholder="22" /><span class="help">SSH port on the node's WireGuard address.</span></label>
       </div>
       <div class="check-row">
         <button class="btn primary" onclick={saveDetails}>Save Node</button>
         <button class="btn ghost" onclick={rotateToken}>Rotate Token</button>
+        <button class="btn ghost" onclick={testSsh} disabled={sshChecking}>
+          {sshChecking ? 'Testing…' : 'Test SSH + Docker'}
+        </button>
       </div>
+      {#if sshCheck}
+        <div class="help" style={`margin-top:-.5rem;color:${sshCheck.ok ? 'var(--ok, #16803c)' : 'var(--danger, #b42318)'}`}>
+          {sshCheck.message}
+        </div>
+      {/if}
       {#if nodeInstall}
         <div class="install-box" style="margin-top:1rem">
           <div class="install-head"><span>New one-time install command</span><button class="btn ghost" onclick={copyInstall}>Copy</button></div>

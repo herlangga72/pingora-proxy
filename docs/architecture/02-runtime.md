@@ -43,6 +43,7 @@ request lifecycle.
 | `DISABLE_TERMINAL` | `false` | Disable PTY session creation. |
 | `CONTROL_WG_IP` | `10.8.0.1` | Only this source address may call `/node-api/manage/*` on a node. |
 | `WG_ENDPOINT` | `203.0.113.10:51821` | Public `host:port` written into generated WireGuard client configs. |
+| `SSH_KEY_FILE` | `/etc/pingora-proxy/ssh/id_ed25519` | Private key for SSH-backed node Docker and terminal management. |
 
 #### Logging and response handling
 

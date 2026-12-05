@@ -67,6 +67,27 @@ impl TerminalManager {
     }
 
     pub fn create(&self, cols: u16, rows: u16) -> Result<String, String> {
+        self.create_with(cols, rows, "/bin/bash".to_string(), vec!["-l".to_string()])
+    }
+
+    pub fn create_ssh(
+        &self,
+        target: &crate::ssh::Target,
+        cols: u16,
+        rows: u16,
+    ) -> Result<String, String> {
+        let mut args = vec!["-tt".to_string()];
+        args.extend(target.ssh_args());
+        self.create_with(cols, rows, "ssh".to_string(), args)
+    }
+
+    fn create_with(
+        &self,
+        cols: u16,
+        rows: u16,
+        program: String,
+        args: Vec<String>,
+    ) -> Result<String, String> {
         if disabled() {
             return Err("terminal is disabled".to_string());
         }
@@ -96,9 +117,11 @@ impl TerminalManager {
         let read_alive = Arc::clone(&alive);
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut command = Command::new("/bin/bash");
+            let mut command = Command::new(&program);
+            for arg in &args {
+                command.arg(arg);
+            }
             command
-                .arg("-l")
                 .env("TERM", "xterm-256color")
                 .env("COLORTERM", "truecolor")
                 .stdin(match slave.try_clone() {

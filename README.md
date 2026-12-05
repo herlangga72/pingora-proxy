@@ -122,7 +122,7 @@ sudo systemctl enable --now pingora-proxy
 ### Add a node
 
 1. Open **Edge Nodes → Add Node**.
-2. Enter a name, WireGuard IP, and optional public host.
+2. Enter a name, WireGuard IP, SSH user/port, and optional public host.
 3. The control plane creates the WireGuard peer and shows a one-time command:
 
 ```bash
@@ -130,7 +130,8 @@ curl -fsSL https://proxy-admin.example.com/node-enroll/<token>.sh | sudo bash
 ```
 
 4. Run it on the new machine. It installs `wireguard-tools` if needed, writes
-   `/etc/wireguard/wg0.conf`, enables `wg-quick@wg0`, and prints `wg show`.
+   `/etc/wireguard/wg0.conf`, enables `wg-quick@wg0`, installs the control-plane
+   SSH key for the configured user, and prints `wg show`.
 5. Add routes pointing at the node's WireGuard address and service ports.
 
 The Pingora node agent is only needed for static serving and agent-based
@@ -146,7 +147,8 @@ The WireGuard, Docker, and Terminal tabs share a target picker:
 | Target | API path | Needs |
 |---|---|---|
 | Control plane | `/api/docker`, `/api/terminal/*` | Docker socket / PTY permissions on the control plane |
-| Registered node | `/api/manage/*?node=<id>` | Pingora node agent on `wg_ip:port` |
+| Registered node with SSH | `/api/manage/*?node=<id>` | SSH user/port from the node record; Docker and terminal use SSH |
+| Registered node without SSH | `/api/manage/*?node=<id>` | Pingora node agent on `wg_ip:port` |
 | WireGuard peer | `/api/manage/*?peer=<wg_ip>` | Pingora node agent on the peer, normally `:18080` |
 
 The control plane restricts `/node-api/manage/*` on a node to `CONTROL_WG_IP`

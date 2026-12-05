@@ -29,10 +29,18 @@ pub struct NodeRecord {
     pub wg_interface: String,
     #[serde(default)]
     pub wg_public_key: String,
+    #[serde(default)]
+    pub ssh_user: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ssh_port() -> u16 {
+    22
 }
 
 #[derive(Clone, Default)]
@@ -73,6 +81,10 @@ pub struct NodeView {
     pub wg_handshake_unix: u64,
     #[serde(default)]
     pub wg_endpoint: String,
+    #[serde(default)]
+    pub ssh_user: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -264,6 +276,8 @@ impl NodeRegistry {
         host: &str,
         wg_ip: &str,
         port: u16,
+        ssh_user: &str,
+        ssh_port: u16,
     ) -> Option<(NodeView, String)> {
         let token = random_hex(32);
         let token_hash = hash_token(&token);
@@ -300,6 +314,8 @@ impl NodeRegistry {
             routes,
             wg_interface: String::new(),
             wg_public_key: String::new(),
+            ssh_user: ssh_user.to_string(),
+            ssh_port: if ssh_port == 0 { 22 } else { ssh_port },
         };
         let mut inner = self.inner.lock().unwrap();
         inner.nodes.insert(id.clone(), record.clone());
@@ -340,6 +356,8 @@ impl NodeRegistry {
             wg_connected: false,
             wg_handshake_unix: 0,
             wg_endpoint: String::new(),
+            ssh_user: node.ssh_user.clone(),
+            ssh_port: node.ssh_port,
         }
     }
 
@@ -354,6 +372,8 @@ impl NodeRegistry {
         host: &str,
         wg_ip: &str,
         port: u16,
+        ssh_user: &str,
+        ssh_port: u16,
     ) -> Option<NodeView> {
         let mut inner = self.inner.lock().ok()?;
         let runtime = inner.runtime.get(id).cloned();
@@ -362,6 +382,8 @@ impl NodeRegistry {
         node.host = host.to_string();
         node.wg_ip = wg_ip.to_string();
         node.port = port;
+        node.ssh_user = ssh_user.to_string();
+        node.ssh_port = if ssh_port == 0 { 22 } else { ssh_port };
         let view = self.view(node, runtime.as_ref(), now_unix());
         self.save_locked(&inner);
         Some(view)

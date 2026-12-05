@@ -135,9 +135,15 @@ preshared key once; removing a peer saves the interface with `wg-quick save`.
 `TerminalTab.svelte` runs an xterm.js PTY. Both have a target picker:
 
 - **Control plane** calls `/api/docker` and `/api/terminal/*` locally.
-- **Node** calls `/api/manage/*?node=<id>`.
+- **Node with SSH user** calls `/api/manage/*?node=<id>` and the control plane
+  runs Docker/PTY commands over SSH.
+- **Node without SSH user** calls `/api/manage/*?node=<id>` and uses the node
+  agent.
 - **WireGuard peer** calls `/api/manage/*?peer=<wg_ip>` and assumes the peer runs
   the node agent on port 18080.
+
+The node editor stores the SSH user and port used for this transport and has a
+**Test SSH + Docker** button that calls the node's Docker list endpoint.
 
 The terminal binds an open session to the target that created it, so changing
 the dropdown mid-session cannot send input or close the wrong PTY.
