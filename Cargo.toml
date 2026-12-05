@@ -3,6 +3,11 @@ name = "pingora-proxy"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+# Used by the Linux release workflow for targets without a system OpenSSL.
+vendored-openssl = ["dep:openssl", "openssl/vendored"]
+
 [dependencies]
 arc-swap = "1"
 async-trait = "0.1"
@@ -20,6 +25,7 @@ libc = "0.2"
 log = "0.4"
 mime_guess = "2"
 nix = { version = "0.31", features = ["process", "term"] }
+openssl = { version = "0.10", optional = true, default-features = false }
 pingora = { version = "0.9", features = ["proxy", "openssl"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

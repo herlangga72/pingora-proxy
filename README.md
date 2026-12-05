@@ -92,6 +92,12 @@ cd frontend && npm install && npm run build && cd ..
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 ```
 
+The `Linux builds` GitHub Actions workflow publishes five binaries on a `v*`
+tag: `x86_64-v3`, `x86_64-v2`, `x86_64-generic`, `aarch64`, and `armv7` (hard
+float). It builds the frontend once and passes the result to every Rust job.
+Use `x86_64-v3` on modern CPUs, `v2` on older x86-64 machines, and the generic
+build when the target CPU is unknown.
+
 ### Install the control plane
 
 ```bash

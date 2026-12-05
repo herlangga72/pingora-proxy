@@ -1747,6 +1747,7 @@ dependencies = [
  "log",
  "mime_guess",
  "nix",
+ "openssl",
  "pingora",
  "rand 0.8.8",
  "reqwest",
