@@ -132,7 +132,11 @@ jobs:
           workspaces: ". -> target"
 
       - name: Download Rust crates
-        run: cargo fetch --locked
+        run: |
+          cargo fetch --locked --offline || {
+            echo "New crate in Cargo.lock; fetching from crates.io"
+            cargo fetch --locked
+          }
 
       - name: Build
         env:
