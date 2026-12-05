@@ -1,0 +1,22 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: pingora-control
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:80"]
+        labels:
+          node: control
+          role: pingora
+
+  # Written from /etc/pingora-proxy/nodes.json by
+  # pingora-prometheus-nodes.timer. Each enabled node contributes its
+  # Pingora listener and its node_exporter.
+  - job_name: edge-nodes
+    metrics_path: /metrics
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/pingora-nodes.json
+        refresh_interval: 30s

@@ -6,6 +6,7 @@ mod cli;
 mod config;
 mod nginx_import;
 mod nodes;
+mod obs;
 mod proxy;
 mod tasks;
 

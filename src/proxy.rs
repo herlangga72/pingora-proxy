@@ -4,6 +4,7 @@ use crate::config::{
     UpstreamConfig, UpstreamStatus,
 };
 use crate::nodes::NodeRegistry;
+use crate::obs::{unix_secs, ConnectionLogger};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -12,6 +13,9 @@ use pingora::http::ResponseHeader;
 use pingora::prelude::*;
 use pingora::proxy::{ProxyHttp, Session};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,7 +74,7 @@ fn select_backend<'a>(cfg: &'a UpstreamConfig, client_ip: &str) -> (usize, &'a s
     (idx, cfg.backends[idx].as_str())
 }
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 #[derive(Default)]
@@ -78,6 +82,76 @@ pub struct ProxyCtx {
     lb: Option<(Arc<LbState>, usize)>,
     body_limit: Option<u64>,
     body_bytes: u64,
+    trace: Option<TraceInfo>,
+    body_sample: Vec<u8>,
+}
+
+struct TraceInfo {
+    id: String,
+    node: String,
+    ts_unix: u64,
+    start: Instant,
+    client: String,
+    method: String,
+    scheme: String,
+    host: String,
+    uri: String,
+    request_headers: Vec<(String, String)>,
+    response_headers: Vec<(String, String)>,
+    stripped_headers: Vec<(String, String)>,
+    upstream: String,
+    status: u16,
+}
+
+fn header_is_sensitive(name: &str) -> bool {
+    matches!(
+        name,
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-auth-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+    ) || name.contains("token")
+        || name.contains("secret")
+        || name.contains("password")
+        || name.contains("api-key")
+}
+
+fn is_tag_header(name: &str) -> bool {
+    name == "tag" || name.ends_with("-tag")
+}
+
+fn redacted_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .take(128)
+        .map(|(name, value)| {
+            let name = name.as_str().to_ascii_lowercase();
+            let value = if header_is_sensitive(&name) {
+                "<redacted>".to_string()
+            } else {
+                value.to_str().unwrap_or("<binary>").to_string()
+            };
+            (name, value)
+        })
+        .collect()
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+fn metric_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 fn release_lb(ctx: &mut ProxyCtx) {
@@ -194,6 +268,9 @@ pub struct BastionProxy {
     https_port: u16,
     trust_forwarded_proto: bool,
     nodes: NodeRegistry,
+    conn_log: ConnectionLogger,
+    strip_headers: FxHashSet<String>,
+    log_bodies: bool,
 }
 
 impl BastionProxy {
@@ -205,6 +282,15 @@ impl BastionProxy {
         let nodes_path = std::env::var("NODES_FILE")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/etc/pingora-proxy/nodes.json"));
+        let strip_headers = std::env::var("STRIP_RESPONSE_HEADERS")
+            .unwrap_or_else(|_| {
+                "x-tag,x-node-tag,x-node-id,x-connection-id,x-request-id,server,x-powered-by"
+                    .to_string()
+            })
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         Self {
             routes: Arc::new(ArcSwap::from_pointee(routes)),
             users: Arc::new(ArcSwap::from_pointee(users)),
@@ -221,7 +307,86 @@ impl BastionProxy {
                 .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
             nodes: NodeRegistry::load(nodes_path),
+            conn_log: ConnectionLogger::from_env(),
+            strip_headers,
+            log_bodies: std::env::var("CONNECTION_LOG_BODIES")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false),
         }
+    }
+
+    fn metrics_allowed(&self, session: &Session) -> bool {
+        let private_client = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| is_private_ip(a.ip()))
+            .unwrap_or(false);
+        if private_client {
+            return true;
+        }
+        let Ok(expected) = std::env::var("METRICS_TOKEN") else {
+            return false;
+        };
+        if expected.is_empty() {
+            return false;
+        }
+        session
+            .req_header()
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v == format!("Bearer {expected}"))
+            .unwrap_or(false)
+    }
+
+    fn render_metrics(&self) -> String {
+        let node = metric_label(self.conn_log.node());
+        let mut out = String::new();
+        out.push_str("# HELP pingora_build_info Build information.\n");
+        out.push_str("# TYPE pingora_build_info gauge\n");
+        out.push_str(&format!(
+            "pingora_build_info{{version=\"{}\"}} 1\n",
+            metric_label(env!("CARGO_PKG_VERSION"))
+        ));
+        out.push_str("# HELP pingora_node_info Node identity.\n");
+        out.push_str("# TYPE pingora_node_info gauge\n");
+        out.push_str(&format!("pingora_node_info{{node=\"{node}\"}} 1\n"));
+        out.push_str("# HELP pingora_uptime_seconds Process uptime.\n");
+        out.push_str("# TYPE pingora_uptime_seconds gauge\n");
+        out.push_str(&format!(
+            "pingora_uptime_seconds {}\n",
+            self.started_at.elapsed().as_secs()
+        ));
+        out.push_str("# HELP pingora_active_connections In-flight connections.\n");
+        out.push_str("# TYPE pingora_active_connections gauge\n");
+        out.push_str(&format!(
+            "pingora_active_connections {}\n",
+            self.active_conns.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP pingora_requests_total Requests observed.\n");
+        out.push_str("# TYPE pingora_requests_total counter\n");
+        out.push_str(&format!(
+            "pingora_requests_total {}\n",
+            self.total_reqs.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP pingora_route_last_status Last upstream status per route.\n");
+        out.push_str("# TYPE pingora_route_last_status gauge\n");
+        out.push_str("# HELP pingora_route_ok Last route result (1 ok, 0 error).\n");
+        out.push_str("# TYPE pingora_route_ok gauge\n");
+        if let Ok(statuses) = self.statuses.lock() {
+            for (host, status) in statuses.iter() {
+                let host = metric_label(host);
+                out.push_str(&format!(
+                    "pingora_route_last_status{{host=\"{host}\"}} {}\n",
+                    status.status
+                ));
+                out.push_str(&format!(
+                    "pingora_route_ok{{host=\"{host}\"}} {}\n",
+                    if status.ok { 1 } else { 0 }
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -235,6 +400,29 @@ impl ProxyHttp for BastionProxy {
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         self.active_conns.fetch_add(1, Ordering::Relaxed);
         self.total_reqs.fetch_add(1, Ordering::Relaxed);
+        if session.req_header().uri.path() == "/metrics" {
+            if !self.metrics_allowed(session) {
+                return send_response(session, 404, "text/plain", b"Not Found".to_vec(), &[]).await;
+            }
+            if session.req_header().method.as_str() != "GET" {
+                return send_response(
+                    session,
+                    405,
+                    "text/plain",
+                    b"Method Not Allowed".to_vec(),
+                    &[("Allow", "GET")],
+                )
+                .await;
+            }
+            return send_response(
+                session,
+                200,
+                "text/plain; version=0.0.4",
+                self.render_metrics().into_bytes(),
+                &[],
+            )
+            .await;
+        }
         let host = session
             .req_header()
             .headers
@@ -263,6 +451,36 @@ impl ProxyHttp for BastionProxy {
                     .and_then(|v| v.to_str().ok())
                     .map(|v| v.eq_ignore_ascii_case("https"))
                     .unwrap_or(false));
+
+        let client_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.ip().to_string())
+            .unwrap_or_default();
+        let method = session.req_header().method.as_str().to_string();
+        let uri = session
+            .req_header()
+            .uri
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/")
+            .to_string();
+        ctx.trace = Some(TraceInfo {
+            id: self.conn_log.new_id(&client_ip),
+            node: self.conn_log.node().to_string(),
+            ts_unix: unix_secs(),
+            start: Instant::now(),
+            client: client_ip,
+            method,
+            scheme: if is_tls { "https" } else { "http" }.to_string(),
+            host: host.clone(),
+            uri,
+            request_headers: redacted_headers(&session.req_header().headers),
+            response_headers: Vec::new(),
+            stripped_headers: Vec::new(),
+            upstream: String::new(),
+            status: 0,
+        });
 
         let is_admin = host_no_port == self.oauth.admin_host;
         let known_route = self.routes.load().contains_key(host_no_port);
@@ -393,6 +611,15 @@ impl ProxyHttp for BastionProxy {
         _end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        if self.log_bodies {
+            if let Some(chunk) = body {
+                let room = 4096usize.saturating_sub(ctx.body_sample.len());
+                if room > 0 {
+                    ctx.body_sample
+                        .extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
+            }
+        }
         if let Some(limit) = ctx.body_limit {
             if let Some(chunk) = body {
                 ctx.body_bytes = ctx.body_bytes.saturating_add(chunk.len() as u64);
@@ -430,6 +657,9 @@ impl ProxyHttp for BastionProxy {
             .map(|a| a.ip().to_string())
             .unwrap_or_default();
         let (backend_idx, backend_addr) = select_backend(cfg, &client_ip);
+        if let Some(trace) = ctx.trace.as_mut() {
+            trace.upstream = backend_addr.to_string();
+        }
         if cfg.lb_mode == LoadBalanceMode::LeastConn && cfg.backends.len() > 1 {
             ctx.lb = Some((Arc::clone(&cfg.lb_state), backend_idx));
         }
@@ -536,7 +766,7 @@ impl ProxyHttp for BastionProxy {
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        _ctx: &mut Self::CTX,
+        ctx: &mut Self::CTX,
     ) -> Result<()> {
         let host = session
             .req_header()
@@ -550,6 +780,37 @@ impl ProxyHttp for BastionProxy {
             for (k, v) in &cfg.response_headers {
                 let _ = upstream_response.insert_header(k.clone(), v.as_str());
             }
+        }
+        let status = upstream_response.status.as_u16();
+        let names: Vec<http::HeaderName> = upstream_response.headers.keys().cloned().collect();
+        for name in names {
+            let lower = name.as_str().to_ascii_lowercase();
+            let value = upstream_response
+                .headers
+                .get(&name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            if self.strip_headers.contains(&lower) || is_tag_header(&lower) {
+                if let Some(trace) = ctx.trace.as_mut() {
+                    trace.stripped_headers.push((lower.clone(), value));
+                }
+                upstream_response.remove_header(name.as_str());
+                continue;
+            }
+            if let Some(trace) = ctx.trace.as_mut() {
+                trace.response_headers.push((
+                    lower,
+                    if header_is_sensitive(&name.as_str().to_ascii_lowercase()) {
+                        "<redacted>".to_string()
+                    } else {
+                        value
+                    },
+                ));
+            }
+        }
+        if let Some(trace) = ctx.trace.as_mut() {
+            trace.status = status;
         }
         Ok(())
     }
@@ -565,24 +826,55 @@ impl ProxyHttp for BastionProxy {
             .or_else(|| session.req_header().uri.host())
             .unwrap_or("");
         let host_no_port = host.split(':').next().unwrap_or(host);
-        if host_no_port == self.oauth.admin_host || host_no_port.is_empty() {
-            return;
-        }
         let status = session
             .response_written()
             .map(|r| r.status.as_u16())
             .unwrap_or(if e.is_some() { 502 } else { 0 });
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let entry = UpstreamStatus {
-            last_seen_unix: now,
-            status,
-            ok: e.is_none() && status > 0 && status < 500,
-        };
-        if let Ok(mut guard) = self.statuses.lock() {
-            guard.insert(host_no_port.to_string(), entry);
+        if host_no_port != self.oauth.admin_host && !host_no_port.is_empty() {
+            let now = unix_secs();
+            let entry = UpstreamStatus {
+                last_seen_unix: now,
+                status,
+                ok: e.is_none() && status > 0 && status < 500,
+            };
+            if let Ok(mut guard) = self.statuses.lock() {
+                guard.insert(host_no_port.to_string(), entry);
+            }
+        }
+        if let Some(trace) = ctx.trace.take() {
+            let status = if status == 0 { trace.status } else { status };
+            let duration_ms = trace.start.elapsed().as_millis() as u64;
+            let body_hash = if ctx.body_sample.is_empty() {
+                None
+            } else {
+                Some(hex::encode(Sha256::digest(&ctx.body_sample)))
+            };
+            let body_preview = if self.log_bodies && !ctx.body_sample.is_empty() {
+                Some(String::from_utf8_lossy(&ctx.body_sample).to_string())
+            } else {
+                None
+            };
+            let entry = json!({
+                "ts_unix": trace.ts_unix,
+                "id": trace.id,
+                "node": trace.node,
+                "client": trace.client,
+                "method": trace.method,
+                "scheme": trace.scheme,
+                "host": trace.host,
+                "uri": trace.uri,
+                "status": status,
+                "duration_ms": duration_ms,
+                "upstream": trace.upstream,
+                "request_headers": trace.request_headers,
+                "response_headers": trace.response_headers,
+                "stripped_headers": trace.stripped_headers,
+                "request_body_bytes": ctx.body_sample.len(),
+                "request_body_sha256": body_hash,
+                "request_body_preview": body_preview,
+                "error": e.map(|err| err.to_string()).unwrap_or_default(),
+            });
+            self.conn_log.write(&entry);
         }
     }
 }
@@ -590,6 +882,7 @@ impl ProxyHttp for BastionProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn lb_cfg(mode: LoadBalanceMode) -> UpstreamConfig {
         let mut cfg = UpstreamConfig::plain("10.0.0.1:80");
@@ -658,6 +951,41 @@ mod tests {
         release_lb(&mut ctx);
         assert_eq!(cfg.lb_state.active[idx].load(Ordering::Relaxed), 0);
         assert!(ctx.lb.is_none());
+    }
+
+    #[test]
+    fn sensitive_headers_are_redacted() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("authorization", http::HeaderValue::from_static("Bearer x"));
+        headers.insert("x-tag", http::HeaderValue::from_static("node-a"));
+        let pairs = redacted_headers(&headers);
+        assert_eq!(
+            pairs
+                .iter()
+                .find(|(name, _)| name == "authorization")
+                .map(|(_, value)| value.as_str()),
+            Some("<redacted>")
+        );
+        assert_eq!(
+            pairs
+                .iter()
+                .find(|(name, _)| name == "x-tag")
+                .map(|(_, value)| value.as_str()),
+            Some("node-a")
+        );
+    }
+
+    #[test]
+    fn metric_labels_escape_quotes_and_newlines() {
+        assert_eq!(metric_label("a\"b\nc"), "a\\\"b\\nc");
+    }
+
+    #[test]
+    fn tag_headers_are_detected() {
+        assert!(is_tag_header("x-tag"));
+        assert!(is_tag_header("x-backend-tag"));
+        assert!(is_tag_header("tag"));
+        assert!(!is_tag_header("x-target"));
     }
 
     #[test]

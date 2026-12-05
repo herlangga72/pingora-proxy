@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically refresh Prometheus node targets
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

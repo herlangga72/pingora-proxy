@@ -186,7 +186,7 @@ Nodes are stored in `/etc/pingora-proxy/nodes.json` (0600) on the control
 plane. Each node has its own ID, token hash, WireGuard address/port, public
 host, and local route table. The admin UI creates and manages them. The token
 selects the node, and the pull doubles as a heartbeat. A successful pull marks
-the node online for 45 seconds. On the node, `pingora-node-sync.timer` runs
+the node online for 120 seconds. On the node, `pingora-node-sync.timer` runs
 every 30 seconds:
 
 1. reads `NODE_CONFIG_URL` and `NODE_CONFIG_TOKEN` from `node.env`;
@@ -242,7 +242,66 @@ NODE_CONFIG_TOKEN=<per-node-token>
 NODE_WG_IP=10.8.0.3
 NODE_PORT=18080
 NODE_SYNC_SERVICE=pingora-node.service
+NODE_NAME=home-a
+CONNECTION_LOG_DIR=/var/log/pingora-proxy
+CONNECTION_LOG_RETENTION_DAYS=7
 ```
+
+## Monitoring and private request logs
+
+Every node exposes Prometheus metrics on its WireGuard listener at `/metrics`.
+`install-node.sh` also installs `prometheus-node-exporter`, bound to
+`<wg_ip>:9100`. Neither endpoint is reachable from the public internet.
+
+On the control plane:
+
+```bash
+sudo bash deploy/install-prometheus-control.sh
+```
+
+This installs Prometheus on `127.0.0.1:9091` (Cockpit already owns `9090`) and
+uses `/etc/prometheus/pingora-nodes.json`, rendered from `nodes.json` by
+`pingora-prometheus-nodes.timer`. Each enabled node contributes two targets:
+the Pingora listener and `node_exporter`.
+
+Verify:
+
+```bash
+curl -s http://10.8.0.2:18080/metrics | head
+curl -s http://10.8.0.2:9100/metrics | head
+curl -s http://127.0.0.1:9091/api/v1/targets | python3 -m json.tool | head
+```
+
+The metrics endpoint is allowed from loopback/private addresses. To scrape it
+from a non-private address, set `METRICS_TOKEN` on the proxy and send
+`Authorization: Bearer <token>`.
+
+### Connection IDs and daily logs
+
+The proxy assigns each request an opaque `id`: a SHA-256 hash of node, client,
+time, and a random nonce. The hash is **never returned to clients**. It is only
+a lookup key in private JSONL logs:
+
+```text
+/var/log/pingora-proxy/connections-YYYY-MM-DD.log   # 0600, daily
+```
+
+Each line contains the opaque `id`, timestamp, method, host, URI, status,
+duration, upstream, redacted request/response headers, any stripped tag
+headers, and optional body hash/preview. Look up a request by ID:
+
+```bash
+sudo jq -c 'select(.id=="<id>")' /var/log/pingora-proxy/connections-*.log
+```
+
+Logs rotate at UTC midnight and files older than
+`CONNECTION_LOG_RETENTION_DAYS` (default 7) are deleted. Set
+`CONNECTION_LOG_BODIES=1` only when you need body previews and accept that
+request bodies may contain secrets.
+
+Upstream identity headers such as `x-tag`, `server`, and `x-powered-by` are
+stripped before responses reach clients. The stripped values are recorded in
+the private log instead. Override the list with `STRIP_RESPONSE_HEADERS`.
 
 ## Public routes and multi-backend load balancing
 
@@ -471,6 +530,9 @@ upgrade path prefix secret out of logs.
 | `502` from the edge | Node listener not running, wrong WG IP/port, or node firewall blocking the control-plane IP |
 | `401` on `/node-api/config` | Node token is wrong, disabled, or the record was deleted |
 | Node sync does not apply | `systemctl start pingora-node-sync.service`; read `journalctl -u pingora-node-sync`; check DNS/TLS to the admin host |
+| Prometheus target is down | Check the node's `pingora-node`/`prometheus-node-exporter` services and that the WG address is reachable; run `/usr/local/bin/pingora-prometheus-nodes` after registry changes |
+| `/metrics` returns 500 | The node is still running an older binary; redeploy the release |
+| `/metrics` returns 404 from the internet | Expected: metrics are restricted to private/loopback clients |
 | WireGuard handshake missing | Endpoint, public keys, PSK mismatch, or UDP `51821` blocked |
 | Tunnel dropped right after editing `wg0.conf` | `wg-quick` reloaded and applied a PSK the peer does not have yet; update the peer PSK or restore `wg0.conf.pre-psk` |
 | Throughput caps near ~70 Mbps | Raise `rmem_default`/`wmem_default`; check MTU and BBR |
@@ -486,3 +548,8 @@ upgrade path prefix secret out of logs.
   the install command. Treat that command as a secret.
 - Do not expose the admin host without OAuth/2FA; the node API has its own
   per-node bearer token and should still be restricted to the tunnel/edge.
+- Prometheus listens on `127.0.0.1:9091`; `node_exporter` and the Pingora
+  `/metrics` endpoint bind only to the WireGuard address. Do not publish them.
+- Connection logs contain request metadata and are `0600`. They rotate daily and
+  are pruned after `CONNECTION_LOG_RETENTION_DAYS`. The opaque connection `id`
+  is a private lookup key, never a client-visible header.

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const ONLINE_WINDOW_SECS: u64 = 45;
+const ONLINE_WINDOW_SECS: u64 = 120;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NodeRecord {

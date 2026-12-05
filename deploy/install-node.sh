@@ -15,6 +15,7 @@ NODE_SYNC_SERVICE="${NODE_SYNC_SERVICE:-pingora-node.service}"
 NODE_WG_IP="${NODE_LISTEN%:*}"
 NODE_PORT="${NODE_LISTEN##*:}"
 NODE_VERSION="${NODE_VERSION:-edge}"
+NODE_NAME="${NODE_NAME:-${NODE_HOST:-$(hostname)}}"
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 [ -x "$BIN_SRC" ] || { echo "missing release binary: $BIN_SRC" >&2; exit 1; }
@@ -22,6 +23,7 @@ NODE_VERSION="${NODE_VERSION:-edge}"
 install -m 0755 "$BIN_SRC" /usr/local/bin/pingora-proxy
 install -d -m 0755 /etc/pingora-proxy
 install -d -o "$NODE_USER" -g "$NODE_USER" -m 0755 "$STATIC_ROOT"
+install -d -o "$NODE_USER" -g "$NODE_USER" -m 0750 /var/log/pingora-proxy
 
 if [ ! -f /etc/pingora-proxy/node.env ]; then
     secret="$(openssl rand -hex 32)"
@@ -38,12 +40,40 @@ TRUST_FORWARDED_PROTO=1
 NODE_WG_IP=$NODE_WG_IP
 NODE_PORT=$NODE_PORT
 NODE_VERSION=$NODE_VERSION
+NODE_NAME=$NODE_NAME
 NODE_CONFIG_URL=$NODE_CONFIG_URL
 NODE_CONFIG_TOKEN=$NODE_CONFIG_TOKEN
 NODE_SYNC_SERVICE=$NODE_SYNC_SERVICE
+CONNECTION_LOG_DIR=/var/log/pingora-proxy
+CONNECTION_LOG_RETENTION_DAYS=7
+CONNECTION_LOG_BODIES=0
 RUST_LOG=info
 EOF
     chmod 0600 /etc/pingora-proxy/node.env
+fi
+
+# Existing node installs keep their token; add new observability defaults.
+ensure_env() {
+    grep -q "^$1=" /etc/pingora-proxy/node.env || echo "$1=$2" >> /etc/pingora-proxy/node.env
+}
+ensure_env NODE_NAME "$NODE_NAME"
+ensure_env CONNECTION_LOG_DIR /var/log/pingora-proxy
+ensure_env CONNECTION_LOG_RETENTION_DAYS 7
+ensure_env CONNECTION_LOG_BODIES 0
+ensure_env STRIP_RESPONSE_HEADERS "x-tag,x-node-tag,x-node-id,x-connection-id,x-request-id,server,x-powered-by"
+
+if [ "${ENABLE_NODE_EXPORTER:-1}" = "1" ]; then
+    if ! command -v prometheus-node-exporter >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq prometheus-node-exporter || true
+    fi
+    if command -v prometheus-node-exporter >/dev/null 2>&1; then
+        cat > /etc/default/prometheus-node-exporter <<EOF
+ARGS="--web.listen-address=${NODE_WG_IP}:9100"
+EOF
+        systemctl enable prometheus-node-exporter >/dev/null 2>&1 || true
+        systemctl restart prometheus-node-exporter >/dev/null 2>&1 || true
+    fi
 fi
 
 if [ -n "$NODE_HOST" ]; then
