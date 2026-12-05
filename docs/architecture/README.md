@@ -14,8 +14,8 @@ Read in order:
 | 5 | [Frontend and Workers](05-frontend-workers.md) | Svelte structure, component state, background tasks. |
 | 6 | [Operations](06-operations.md) | Deployment, testing, extension recipes, limitations. |
 
-For deployment and WireGuard specifics, see
-[Headless Edge Nodes](../node-deployment.md).
+For multi-node deployment, one-time enrollment, and WireGuard specifics, see
+[Multi-Node Deployment](../node-deployment.md).
 
 ## Conventions
 

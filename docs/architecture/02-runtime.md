@@ -22,7 +22,7 @@ request lifecycle.
 | `TLS_KEY` | `/etc/letsencrypt/live/example.com/privkey.pem` | Private key. |
 | `GRACE_PERIOD_SECONDS` | `30` | Pingora graceful shutdown window. |
 | `TRUST_FORWARDED_PROTO` | `false` | Trust `X-Forwarded-Proto: https` from the peer. |
-| `ROUTES_FILE` | `/etc/pingora-proxy/routes.json` | Public route table. |
+| `ROUTES_FILE` | `/etc/pingora-proxy/routes.json` | Legacy/import route table when `DB_FILE` is unset; local node routes on an agent. |
 | `DB_FILE` | empty | SQLite database path on the control plane. When set, routes/users/nodes/certs are stored there and the JSON files are imported once. Leave empty on edge nodes. |
 
 #### Admin and OAuth
@@ -34,7 +34,7 @@ request lifecycle.
 | `GOOGLE_CLIENT_SECRET` | empty | Google OAuth client secret. |
 | `ALLOWED_EMAILS` | empty | Initial allowlist, comma separated. |
 | `SESSION_SECRET` | insecure placeholder | HMAC key for session and OAuth-state cookies. Must be changed. |
-| `NODES_FILE` | `/etc/pingora-proxy/nodes.json` | Node registry. |
+| `NODES_FILE` | `/etc/pingora-proxy/nodes.json` | Legacy node registry when `DB_FILE` is unset. |
 | `NODE_CONFIG_TOKEN` | empty | Shared bearer token for the legacy `/node-config` endpoint. |
 | `NODE_ROUTES_FILE` | `/etc/pingora-proxy/node-routes.json` | Static local route file used by `/node-config`. |
 | `NODE_TCP_CHECK_INTERVAL_SECS` | `15` | Interval for TCP probes to every enabled node listener. |
@@ -124,11 +124,10 @@ route store. Fields marked `skip` are runtime-only.
 | `static_root` | string | Serve files from this directory instead of connecting upstream. |
 | `lb_state` | runtime | Atomic counters shared across config clones. Not serialized. |
 
-`load_or_default_routes()` seeds a map if the file is missing or invalid. The
-seed list in `config.rs` still contains some example `10.8.0.2:80` targets
-from the pre-Pingora Nginx era. A production `routes.json` should always be
-treated as authoritative, and those seed values should not be relied on after
-Nginx has been removed.
+`load_or_default_routes()` imports the legacy route file once, then serves from
+SQLite. The built-in seed list is only used for a brand-new install; once the
+store is initialized, an empty route table stays empty. The seed values are
+examples and should be replaced for production.
 
 ### 4.4 `OAuthConfig`
 
@@ -161,6 +160,8 @@ the next request.
 | `token_hash` | SHA-256 of the one-time node token. |
 | `created_unix` | Creation time. |
 | `routes` | Node-local route map pushed to the node. |
+| `wg_interface` | WireGuard interface used when the node was enrolled. |
+| `wg_public_key` | Enrolled peer public key, used to remove the peer on delete. |
 
 Runtime heartbeat data is kept in memory only:
 
@@ -267,7 +268,8 @@ This chooses the backend and configures the connection.
 - `protocol=auto` schedules a background probe:
   - if TLS is enabled and a TCP connect to the primary address succeeds, choose
     `h2`, otherwise `h1`;
-  - write the chosen value back to `routes.json`;
+  - write the chosen value back to the route store (SQLite on the control
+    plane, local `routes.json` on an agent-only node);
   - swap the route table.
   The probe currently checks `cfg.addr`, not every entry in `backends`.
 

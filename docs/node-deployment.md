@@ -1,4 +1,4 @@
-# Headless Edge Nodes and the WireGuard Backbone
+# Multi-Node Deployment and the WireGuard Backbone
 
 This document describes the control-plane / edge-node model used by PingoraOS:
 
@@ -6,11 +6,13 @@ This document describes the control-plane / edge-node model used by PingoraOS:
   owns DNS-facing routes, and manages nodes;
 - many **headless edge nodes** (home servers, VPS, lab boxes) join over WireGuard;
 - the control plane load-balances public hostnames across node backends;
-- nodes pull their local route table from the control plane, so routes are
-  changed in one place.
+- adding a node enrolls a WireGuard peer and returns a one-time command;
+- the Pingora agent is optional: plain services are reached over the tunnel,
+  while the agent adds static serving and local route publishing.
 
-The goal is a reusable backbone: deploy one tarball on a new machine, join it to
-the WireGuard mesh, and it becomes a routable backend in minutes.
+The goal is a reusable backbone: enroll a machine with one command, point a
+route at one of its WireGuard-reachable service ports, and it becomes a routable
+backend in minutes.
 
 ## Topology
 
@@ -47,7 +49,49 @@ WireGuard handshake. The inner HTTP hop and node listener are unchanged.
 | WireGuard PSK | enabled on the control-plane <-> home-node peer |
 | Node transport | HTTP inside WireGuard; outer transport currently `wstunnel` over WSS/TLS |
 
-## One-artifact node deployment
+## Recommended: WireGuard-only node enrollment
+
+The control plane can enroll a node without installing the Pingora agent.
+Adding a node creates the WireGuard peer, allocates the address, stores the
+peer, and returns a one-time command:
+
+```bash
+curl -fsSL https://proxy-admin.example.com/node-enroll/<token>.sh | sudo bash
+```
+
+What the one-time script does:
+
+1. Refuses to run unless it is root.
+2. Installs `wireguard-tools` with `apt-get` or `dnf` if `wg` is missing.
+3. Writes `/etc/wireguard/wg0.conf` with the generated private key, PSK,
+   control-plane endpoint, and `10.8.0.0/20` allowed IPs.
+4. Enables and starts `wg-quick@wg0`.
+5. Prints `wg show wg0` and a completion message.
+
+The URL is valid for one hour and exactly one download. Reusing it returns
+`410 Gone`. The private key and PSK live only in that script; they are not
+returned by the admin API.
+
+After enrollment, the node is a normal WireGuard peer. Add routes in the
+control plane that point to its reachable services, for example:
+
+```json
+{
+  "app.example.com": {
+    "addr": "10.8.0.3:3000",
+    "wireguard": true,
+    "description": "Application service on node B"
+  }
+}
+```
+
+The agent is only needed if that node should serve static files, publish its
+own local route table, or accept agent-based Docker/terminal management.
+
+## Optional: one-artifact node agent deployment
+
+Use this when you want the node to run its own Pingora listener on the
+WireGuard address (for static roots or node-local routes):
 
 Build the bundle on the machine that has the source and Rust toolchain:
 
@@ -182,10 +226,12 @@ X-Node-Wg-Ip: <wireguard-ip>
 X-Node-Port: <listener-port>
 ```
 
-Nodes are stored in `/etc/pingora-proxy/nodes.json` (0600) on the control
-plane. Each node has its own ID, token hash, WireGuard address/port, public
-host, and local route table. The admin UI creates and manages them. The token
-selects the node. The pull records hostname, version, and last-seen metadata.
+Nodes are stored in SQLite (`DB_FILE`) on the control plane, with
+`/etc/pingora-proxy/nodes.json` used only as a one-time legacy import fallback.
+Each node has its own ID, token hash, WireGuard address/port and peer identity,
+public host, and local route table. The admin UI creates and manages them. The
+token selects the node. The pull records hostname, version, and last-seen
+metadata.
 Independently, the control plane runs a TCP check against every enabled node's
 `wg_ip:port` every 15 seconds. The Nodes tab shows `TCP open` or `TCP closed`
 plus the check age, and only a recent successful TCP check marks the node
@@ -252,22 +298,21 @@ means Gzip-only, so existing routes keep working without a config change.
 The admin UI has a **Nodes** tab:
 
 - **Add Node**: name, public host, WireGuard IP, listener port.
-- The control plane creates the node record, adds the public host route to the
-  data-plane route table, and shows a one-time install command containing the
-  per-node token.
+- The control plane creates the WireGuard peer, writes named peer metadata,
+  adds the node record and public host route, and shows a one-time enrollment
+  URL/one-liner plus an optional agent install command.
 - The table shows online/offline, TCP check state and age, hostname/version,
-  WireGuard endpoint, route count, and last-seen time.
-- **Manage** opens the node identity, its local route JSON, and token rotation.
-  The local route table is what that node pulls and serves behind the edge.
+  WireGuard interface/name/handshake, route count, and last-seen time.
+- **Terminal** and **Docker** jump directly to those tabs with the node target
+  preselected.
+- **Manage** opens identity, live health, quick terminal/Docker/site actions,
+  and a structured editor for the node's local services. Advanced JSON remains
+  available behind a disclosure.
 - **Disable** stops config pulls and marks the node offline; **Delete** removes
-  the record and its public host route.
+  the record, its public host route, its WireGuard peer, and the peer metadata.
 
-The current create flow still expects the operator to install the WireGuard
-peer/config. The next enrollment step is to accept a node's WireGuard public key
-and a WG config in the UI, have the control plane add the peer and allocate an
-IP/PSK, then return a fully self-configuring install command. The node bundle
-already accepts `NODE_CONFIG_URL`, `NODE_CONFIG_TOKEN`, `NODE_HOST`,
-`NODE_LISTEN`, `NODE_WG_IP`, and `NODE_PORT`.
+The node bundle is optional and still accepts `NODE_CONFIG_URL`,
+`NODE_CONFIG_TOKEN`, `NODE_HOST`, `NODE_LISTEN`, `NODE_WG_IP`, and `NODE_PORT`.
 
 The **System** tab includes a private connection lookup: enter an opaque
 connection id, host, or URI and it searches the daily logs on the control plane.
@@ -298,7 +343,8 @@ sudo bash deploy/install-prometheus-control.sh
 ```
 
 This installs Prometheus on `127.0.0.1:9091` (Cockpit already owns `9090`) and
-uses `/etc/prometheus/pingora-nodes.json`, rendered from `nodes.json` by
+uses `/etc/prometheus/pingora-nodes.json`, rendered from SQLite (falling back to
+the legacy `nodes.json`) by
 `pingora-prometheus-nodes.timer`. Each enabled node contributes two targets:
 the Pingora listener and `node_exporter`.
 
@@ -343,7 +389,10 @@ the private log instead. Override the list with `STRIP_RESPONSE_HEADERS`.
 
 ## Public routes and multi-backend load balancing
 
-Routes are a JSON map in `/etc/pingora-proxy/routes.json` on the control plane.
+Routes on the control plane live in SQLite (`DB_FILE`) and are served from an
+in-memory `ArcSwap` map. Agent nodes keep their pulled local
+`/etc/pingora-proxy/routes.json`.
+
 A single backend:
 
 ```json
@@ -386,8 +435,22 @@ different WireGuard IPs:
 "backends": ["10.8.0.2:18080", "10.8.0.3:18080"]
 ```
 
-That is the multi-node backbone: add a WireGuard peer, run the node installer,
-add its address to the backend list.
+### Multi-node patterns
+
+- **One public host per node:** create a host route whose primary `addr` is the
+  node's WireGuard IP and service port.
+- **Shared service across nodes:** put each node's address in `backends` and
+  use `least_conn` or `round_robin`.
+- **Control-plane service:** use a loopback address such as `127.0.0.1:3000`
+  and leave `wireguard: false`.
+- **Agent-based static node:** point the route at `wg_ip:18080` and configure
+  the static root in the node's local route table.
+
+All public hosts still terminate TLS at the control plane. Nodes do not need
+public listeners or certificates.
+
+That is the multi-node backbone: add the node in the UI, run its one-time
+enrollment command, then add its WireGuard address to routes or backends.
 
 ## Connection optimization checklist
 
@@ -538,18 +601,19 @@ upgrade path prefix secret out of logs.
 
 ## Adding a new node
 
-1. On the control plane, add a WireGuard peer with the next free address
-   (`10.8.0.3/32`) and an optional PSK.
-2. Configure the node's WireGuard interface (address, peer, keepalive, MTU 1432).
-3. Build/copy `pingora-node.tar.gz`; run `install-node.sh` with a new
-   `NODE_HOST`, `NODE_LISTEN` and `NODE_CONFIG_TOKEN`.
-4. Add the node address to the public route's `backends` list, or add a new
-   hostname route:
+1. Open **Edge Nodes → Add Node** and enter the next free WireGuard address
+   (`10.8.0.3`), a name, and an optional public host.
+2. Copy the one-time command and run it on the new machine. It creates and
+   starts the WireGuard interface.
+3. Add routes that point at the node's services, or add the node address to an
+   existing route's `backends` list:
 
    ```json
    "backends": ["10.8.0.2:18080", "10.8.0.3:18080"]
    ```
 
+4. If you need static serving or agent-based management, install the optional
+   node bundle with `NODE_HOST`, `NODE_LISTEN`, and `NODE_CONFIG_TOKEN`.
 5. Verify:
 
    ```bash
@@ -578,12 +642,14 @@ upgrade path prefix secret out of logs.
 
 ## Security notes
 
-- Keep `/etc/pingora-proxy/*.env`, `nodes.json`, and WireGuard private/PSK files
-  at `0600`.
+- Keep `/etc/pingora-proxy/*.env`, the SQLite database, the legacy JSON
+  fallback, and WireGuard private/PSK files at `0600`.
 - Bind node listeners to the WireGuard address only.
 - Firewall the node port so only `10.8.0.1` can reach it.
-- `nodes.json` stores only token hashes; plaintext tokens are returned once in
-  the install command. Treat that command as a secret.
+- SQLite stores only node token hashes; plaintext tokens are returned once in
+  the optional agent install command. Treat that command as a secret.
+- One-time enrollment URLs contain the WireGuard private key. They work once,
+  expire after one hour, and must not be pasted into logs or tickets.
 - Do not expose the admin host without OAuth/2FA; the node API has its own
   per-node bearer token and should still be restricted to the tunnel/edge.
 - Prometheus listens on `127.0.0.1:9091`; `node_exporter` and the Pingora

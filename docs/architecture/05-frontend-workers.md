@@ -110,13 +110,18 @@ the admin API and used to create a temporary certbot credentials file with mode
 - one-time enrollment one-liner, URL, expiry, and copy buttons;
 - optional agent install command;
 - online status, route count, and last-seen rendering;
+- WireGuard interface/name/handshake state;
+- quick **Terminal** and **Docker** actions for each node;
 - enable/disable and delete calls.
 
 `NodeEditor.svelte` owns:
 
+- live health summary and quick terminal/Docker/site actions;
 - identity and endpoint fields;
 - token rotation;
-- the node-local route JSON editor;
+- a structured node-local service table with add/edit/delete using the same
+  route editor as the public routes;
+- the node-local route JSON editor behind an advanced disclosure;
 - save/reset actions.
 
 ### 12.6 WireGuard, Docker, and Terminal tabs

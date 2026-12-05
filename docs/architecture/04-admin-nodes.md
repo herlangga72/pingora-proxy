@@ -29,7 +29,7 @@ sequenceDiagram
     G-->>P: access token
     P->>G: userinfo
     G-->>P: email
-    P->>P: check users.json
+    P->>P: check SQLite users
     P-->>B: 302 / + signed pingora_session cookie
 ```
 
@@ -64,7 +64,7 @@ All routes below require a valid admin session unless stated otherwise.
 | `DELETE` | `/api/routes` | Delete by `{host}`. |
 | `POST` | `/api/routes/optimize` | Set one route's protocol back to `auto`. |
 | `GET` | `/api/nodes` | List nodes with runtime status. |
-| `POST` | `/api/nodes` | Create a node and return its one-time install command. |
+| `POST` | `/api/nodes` | Enroll a WireGuard peer and return a one-time enrollment URL plus an optional agent install command. |
 | `POST` | `/api/nodes/update` | Update node identity and endpoint. |
 | `POST` | `/api/nodes/token` | Rotate a node token. |
 | `POST` | `/api/nodes/routes` | Replace a node's local route map. |

@@ -25,7 +25,22 @@ The CLI installer also applies:
 
 ### 14.2 Edge node
 
-`deploy/install-node.sh` installs:
+The recommended path is **Edge Nodes → Add Node** in the admin UI. The control
+plane creates the WireGuard peer and returns:
+
+```bash
+curl -fsSL https://proxy-admin.example.com/node-enroll/<token>.sh | sudo bash
+```
+
+The link is single-use and expires after one hour. The script installs
+`wireguard-tools` if needed, writes `/etc/wireguard/wg0.conf`, enables
+`wg-quick@wg0`, and prints `wg show`.
+
+The Pingora agent is optional. Plain services are reachable over WireGuard at
+`wg_ip:service_port`; the agent is needed only for static serving, local route
+publishing, and agent-based management.
+
+To install the optional agent, `deploy/install-node.sh` installs:
 
 - binary to `/usr/local/bin/pingora-proxy`;
 - `/etc/pingora-proxy/node.env` mode `0600`;
@@ -39,7 +54,7 @@ The node listener defaults to `10.8.0.2:18080`. Override with
 `NODE_LISTEN`, `NODE_HOST`, `STATIC_ROOT`, `NODE_CONFIG_URL`, and
 `NODE_CONFIG_TOKEN`.
 
-### 14.3 Node bundle
+### 14.3 Optional node agent bundle
 
 `deploy/build-bundle.sh`:
 
@@ -47,7 +62,8 @@ The node listener defaults to `10.8.0.2:18080`. Override with
 2. stages the binary, installer, sync script, units, and env example;
 3. writes `pingora-node.tar.gz`.
 
-This is the artifact copied to a new node.
+This artifact is only needed for the optional agent. It is not required for
+plain WireGuard-enrolled service hosts.
 
 ### 14.4 WireGuard transport switch
 
@@ -60,7 +76,8 @@ UDP WireGuard.
 
 `deploy/install-prometheus-control.sh` installs Prometheus on
 `127.0.0.1:9091` and a timer that renders
-`/etc/prometheus/pingora-nodes.json` from `nodes.json`.
+`/etc/prometheus/pingora-nodes.json` from SQLite, falling back to the legacy
+`nodes.json` if the database is not present.
 
 This stack is optional. It can be disabled without affecting proxy traffic.
 
@@ -169,9 +186,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://node.example.com/
 
 These are known gaps in the current code, not deployment mistakes.
 
-1. **Single TLS certificate at startup.** `certs.json` is managed by the API but
-   the listener loads only `TLS_CERT` and `TLS_KEY`. Per-SNI selection from
-   `certs.json` is not implemented.
+1. **Single TLS certificate at startup.** Certificate mappings are managed by
+   the API but the listener loads only `TLS_CERT` and `TLS_KEY`. Per-SNI
+   selection from the certificate store is not implemented.
 2. **Rate limiting is stored only.** `rate_limit_rps` is accepted and serialized
    but not enforced.
 3. **Origin check is conditional.** The admin API checks `Origin` only when the
@@ -182,18 +199,17 @@ These are known gaps in the current code, not deployment mistakes.
 6. **Auto-probe checks one address.** It tests `cfg.addr`, not every backend.
 7. **No HTTP range support for static files.** Range requests return the full
    file.
-8. **Direct JSON writes.** Route, user, certificate, and node files are written
-   in place rather than through a temporary-file rename. Keep backups and treat
-   a crash during a write as a recovery case.
+8. **SQLite on the control plane, JSON on agent nodes.** Control-plane state is
+   transactional in SQLite. An optional agent node still writes its pulled
+   local `routes.json` directly.
 9. **Node config is pull-based.** A route change reaches a node on the next
    30-second sync, not instantly.
 10. **Frontend tabs are not URL-backed.** Reloading the page returns to the
     Routes tab.
 11. **Request logs are flushed per request.** This is durable but can add
     latency under high request rates.
-12. **Seed routes still reference the old Nginx port.** The default route table
-    in `config.rs` includes example `10.8.0.2:80` targets. Production
-    `routes.json` must be maintained directly.
+12. **Seed routes are examples.** The default route table in `config.rs` uses
+    example hosts and `10.8.0.2:80` targets. Replace them for production.
 13. **Admin UI assets are uncompressed.** They bypass the proxy compression
     path.
 

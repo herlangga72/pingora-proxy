@@ -25,7 +25,8 @@ number of backends changes.
 
 Admin writes are serialized by `write_lock: tokio::sync::Mutex<()>`. The lock
 covers the clone/store/write sequence for normal route edits. The background
-`protocol=auto` probe writes `routes.json` separately.
+`protocol=auto` probe writes through the same SQLite/JSON persistence helper
+separately.
 
 Load-balancing behavior:
 

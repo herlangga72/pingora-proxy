@@ -15,6 +15,8 @@ The short version:
   static directory;
 - headless edge nodes pull their local route table from the control plane over
   a private WireGuard link;
+- adding a node creates its WireGuard peer and a single-use enrollment URL;
+- the Pingora node agent is optional for plain tunneled services;
 - route changes use `ArcSwap`, so request handling does not need a global lock;
 - request metadata is written to private, day-rotated JSONL logs.
 
@@ -33,8 +35,14 @@ The short version:
 │   │                          load balancing, static serving, logging
 │   ├── admin.rs               OAuth, admin APIs, embedded UI, node APIs
 │   ├── config.rs              UpstreamConfig, OAuthConfig, route/user loaders
+│   ├── store.rs               SQLite persistence and legacy JSON import
 │   ├── compress.rs            gzip/deflate/Brotli/Zstd negotiation and encoders
 │   ├── nodes.rs               Node registry, tokens, heartbeat, node routes
+│   ├── wireguard.rs           Peer status, add/remove, enrollment config
+│   ├── enroll.rs              One-time enrollment tokens and scripts
+│   ├── node_manage.rs         Node/peer management proxy
+│   ├── docker.rs              Docker CLI wrapper
+│   ├── terminal.rs            PTY session manager
 │   ├── obs.rs                 Connection logging and connection search
 │   ├── tasks.rs               ClickHouse TCP relay and cert renewal watcher
 │   ├── cli.rs                 Interactive installer/configure TUI
@@ -58,7 +66,7 @@ The short version:
 │   └── 99-pingora.conf        Network sysctl tuning
 └── docs/
     ├── node-deployment.md     Deployment, WireGuard, operations
-    └── architecture.md        This document
+    └── architecture/          This guide, split into readable parts
 ```
 
 ---
@@ -82,19 +90,29 @@ There are two roles:
 
 1. **Control plane**
    - owns the public TLS certificate and the public listener;
-   - owns `routes.json`, `users.json`, `nodes.json`, and `certs.json`;
+   - owns the SQLite state for routes, users, nodes, and certificates;
    - terminates HTTPS, applies compression, auth, and access rules;
    - forwards node traffic over WireGuard to node listeners.
 
-2. **Headless edge node**
-   - runs the same binary with `TLS_ENABLED=0`;
-   - listens only on a WireGuard address, normally `10.8.0.x:18080`;
-   - serves local services or static directories;
-   - pulls its route table from the control plane and restarts when it changes.
+2. **Node**
+   - has a WireGuard peer in the control-plane interface;
+   - can be a plain service host (no agent), reached at `wg_ip:service_port`;
+   - optionally runs the same binary with `TLS_ENABLED=0` and listens only on
+     a WireGuard address, normally `10.8.0.x:18080`;
+   - optionally pulls a local route table from the control plane and restarts
+     when it changes.
+
+Adding a node creates the WireGuard peer, writes named peer metadata, and
+returns a one-time `curl | sudo bash` enrollment URL. The URL serves a script
+that installs `wireguard-tools` if needed, writes `wg0.conf`, and starts
+`wg-quick@wg0`. The link expires after one hour and works once.
 
 Nodes do not need a public certificate. TLS is terminated once at the control
 plane. The control plane trusts `X-Forwarded-Proto: https` only when
 `TRUST_FORWARDED_PROTO=1`, which is appropriate on the private node listener.
+The control plane's management tabs can target itself, a registered node agent,
+or any WireGuard peer; the node/peer endpoints are restricted by
+`CONTROL_WG_IP` on the receiving side.
 
 ---
 
@@ -144,7 +162,7 @@ The binary creates one `http_proxy_service` with `proxy::BastionProxy`:
 - `TLS_ENABLED=0` skips the TLS listener.
 
 TLS is configured with `TlsSettings::intermediate` and HTTP/2 is enabled. The
-current build loads one certificate pair at startup. The `certs.json` file is
+current build loads one certificate pair at startup. Certificate mappings are
 managed by the admin API, but the listener does not yet perform per-SNI
 certificate selection from it. See
 [Current limitations](06-operations.md#17-current-limitations).
