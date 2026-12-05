@@ -29,6 +29,10 @@ Public DNS is a wildcard (`*.example.com`) to the control plane. The
 wildcard certificate lives only on the control plane. Nodes only need to serve
 plain HTTP on the WireGuard address; TLS is terminated once at the edge.
 
+The reference deployment currently runs the outer WireGuard transport through
+the `wstunnel` TLS fallback (port 8444), so DPI sees TLS rather than the
+WireGuard handshake. The inner HTTP hop and node listener are unchanged.
+
 ## Reference deployment
 
 | Role | Value |
@@ -41,7 +45,7 @@ plain HTTP on the WireGuard address; TLS is terminated once at the edge.
 | Public LB route | `lb.example.com` -> A + B |
 | Edge TLS | TLS 1.3, `X25519MLKEM768` hybrid PQ + ECDSA cert |
 | WireGuard PSK | enabled on the control-plane <-> home-node peer |
-| Node transport | plain HTTP inside WireGuard (no double TLS) |
+| Node transport | HTTP inside WireGuard; outer transport currently `wstunnel` over WSS/TLS |
 
 ## One-artifact node deployment
 
@@ -319,8 +323,10 @@ Measured on the reference 100 Mbps PPPoE line:
   wait Pingora's 300-second default.
 - **Disable unused node features**:
   `DISABLE_CLICKHOUSE=1`, `DISABLE_CERT_RENEWAL=1`, `TLS_ENABLED=0`.
-- **Avoid wstunnel for the primary path.** It adds TCP/TLS framing and throughput
-  loss. Keep it only as a fallback when UDP/WireGuard is blocked.
+- **Direct UDP is still the fastest path.** `wstunnel` adds TCP/TLS framing, but
+  the measured fallback cost on the reference line was small: 83.2 Mbps versus
+  87.8 Mbps direct (~5%). Use the TLS fallback when stealth matters more than
+  the last few percent.
 
 ### Post-quantum and DPI
 
@@ -366,9 +372,64 @@ Two separate concerns:
    stealth. The recommended order:
 
    - normal path: WireGuard + PSK (fastest);
-   - blocked path: AmneziaWG with junk/padding (WireGuard-like performance);
-   - last resort: wstunnel/TLS on a dedicated hostname/port (looks like HTTPS,
-     more overhead).
+   - stealth path: `wstunnel` over WSS/TLS (active in the reference deployment);
+   - blocked path: AmneziaWG with junk/padding (WireGuard-like performance).
+
+## Obfuscated TLS fallback (`wstunnel`)
+
+The fallback is a real TLS 1.3 endpoint, not plain WebSocket:
+
+- control plane: `wstunnel server wss://0.0.0.0:8444`, wildcard certificate,
+  `--restrict-to 127.0.0.1:51821`, and a secret upgrade path prefix;
+- node: `wstunnel client -L udp://127.0.0.1:51822:127.0.0.1:51821?timeout_sec=0`,
+  `wss://tunnel.example.com:8444`, `--tls-verify-certificate`;
+- firewall: `tcp dport 8444 accept` on the control plane;
+- outer TLS: TLS 1.3, `X25519MLKEM768` (verified with `openssl s_client`);
+- throughput: 83.2 Mbps fallback vs 87.8 Mbps direct on the reference line.
+
+Server unit (`/etc/systemd/system/wstunnel-tls-server.service`):
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/wstunnel server wss://0.0.0.0:8444 \
+  --tls-certificate /etc/letsencrypt/live/example.com-0001/fullchain.pem \
+  --tls-private-key /etc/letsencrypt/live/example.com-0001/privkey.pem \
+  --restrict-to 127.0.0.1:51821 \
+  --restrict-http-upgrade-path-prefix <secret-path> \
+  --log-lvl INFO
+Restart=always
+RestartSec=2
+```
+
+Client unit (`/etc/systemd/system/wstunnel-tls-client.service`):
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/wstunnel client \
+  -L 'udp://127.0.0.1:51822:127.0.0.1:51821?timeout_sec=0' \
+  -P <secret-path> --tls-verify-certificate --log-lvl INFO \
+  wss://tunnel.example.com:8444
+Restart=always
+RestartSec=2
+```
+
+Switch transports on the node (root):
+
+```bash
+wg-transport tls      # direct WG -> 127.0.0.1:51822 -> wstunnel WSS
+wg-transport direct   # restore 203.0.113.10:51821 direct UDP
+wg-transport status
+```
+
+`wg-transport` updates both the live WireGuard peer and
+`/etc/systemd/network/90-homelab-server.netdev`, so the choice survives reboot.
+The wstunnel server reloads the certificate automatically when it changes.
+
+SNI is still visible as `tunnel.example.com`; ECH is not configured because
+there is no HTTPS ECH record for the name. `wstunnel` supports
+`--tls-ech-enable` on the client once an ECHConfigList is published in DNS.
+For a hardened deployment, add mTLS (`--tls-client-ca-certs`) and keep the
+upgrade path prefix secret out of logs.
 
 ## Adding a new node
 

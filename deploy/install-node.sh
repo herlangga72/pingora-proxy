@@ -102,4 +102,8 @@ if [ -f "$SYNC_SRC/pingora-node-sync.sh" ]; then
     systemctl enable --now pingora-node-sync.timer
 fi
 
+if [ -f "$SCRIPT_DIR/wg-transport.sh" ]; then
+    install -m 0755 "$SCRIPT_DIR/wg-transport.sh" /usr/local/bin/wg-transport
+fi
+
 systemctl --no-pager status pingora-node.service | head -12
