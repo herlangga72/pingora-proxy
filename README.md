@@ -54,6 +54,10 @@ In **Google Cloud Console → Credentials → OAuth 2.0 Client ID**:
 
 ## Architecture
 
+The full code and runtime guide is split into short readable parts under
+[`docs/architecture/`](docs/architecture/README.md). Start with the
+[overview](docs/architecture/01-overview.md), then follow the reading order.
+
 * `src/main.rs` — `jemalloc` allocator, CLI dispatch, TLS/TCP listeners
 * `src/proxy.rs` — `BastionProxy` (`ProxyHttp`), lock-free routing, protocol probing, passive status tracking
 * `src/admin.rs` — Google OAuth 2.0, `/api/*` endpoints, `rust-embed` static asset server

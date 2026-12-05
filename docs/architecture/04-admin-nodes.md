@@ -1,0 +1,212 @@
+# Admin and Nodes
+
+Part 4 of the [architecture guide](README.md).
+Previous: [Routing and Responses](03-routing.md).
+Next: [Frontend and Workers](05-frontend-workers.md).
+
+This part covers OAuth, the admin APIs, the node registry, and observability.
+
+## 9. Admin plane
+
+`src/admin.rs` handles every request whose `Host` equals `ADMIN_HOST`.
+
+### 9.1 Authentication flow
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant P as Pingora admin
+    participant G as Google OAuth
+
+    B->>P: GET /
+    P-->>B: login HTML (401)
+    B->>P: GET /auth/login
+    P-->>B: 302 Google + state cookie
+    B->>G: consent
+    G-->>B: redirect /auth/callback?code&state
+    B->>P: GET /auth/callback
+    P->>G: exchange code
+    G-->>P: access token
+    P->>G: userinfo
+    G-->>P: email
+    P->>P: check users.json
+    P-->>B: 302 / + signed pingora_session cookie
+```
+
+Details:
+
+- `/auth/login` creates a signed `oauth_state` value and stores it in a
+  short-lived `pingora_state` cookie.
+- `/auth/callback` verifies the state cookie, exchanges the code for a token,
+  reads the Google userinfo endpoint, and checks the email against the current
+  allowlist.
+- A successful login sets `pingora_session`, a 24-hour HMAC cookie.
+- `/auth/logout` clears the cookie.
+- Protected pages and APIs return `401` with a minimal login page when the
+  cookie is missing or invalid.
+
+Mutating API requests are checked against
+`Origin: https://$ADMIN_HOST` when the browser sends an `Origin` header. Requests
+with no `Origin` header are currently allowed, so this is not a complete CSRF
+defense by itself.
+
+### 9.2 Admin API
+
+All routes below require a valid admin session unless stated otherwise.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/users` | List allowed emails. |
+| `POST` | `/api/users` | Add an email. |
+| `DELETE` | `/api/users` | Remove an email. Self-removal is blocked. |
+| `GET` | `/api/routes` | Return the full route map. |
+| `POST` | `/api/routes` | Insert or replace one route. Body is `{host, upstream}`. |
+| `DELETE` | `/api/routes` | Delete by `{host}`. |
+| `POST` | `/api/routes/optimize` | Set one route's protocol back to `auto`. |
+| `GET` | `/api/nodes` | List nodes with runtime status. |
+| `POST` | `/api/nodes` | Create a node and return its one-time install command. |
+| `POST` | `/api/nodes/update` | Update node identity and endpoint. |
+| `POST` | `/api/nodes/token` | Rotate a node token. |
+| `POST` | `/api/nodes/routes` | Replace a node's local route map. |
+| `POST` | `/api/nodes/toggle` | Enable or disable a node. |
+| `DELETE` | `/api/nodes` | Delete a node and its public host route. |
+| `GET` | `/api/status` | RSS, heap, active connections, total requests, uptime, passive upstream status. |
+| `GET` | `/api/connections?q=` | Search private connection logs. |
+| `POST` | `/api/certs/issue` | Run certbot for a single domain or DNS wildcard. |
+| `GET` | `/api/certs` | Read `certs.json`. |
+| `POST` | `/api/certs` | Add or replace a certificate mapping. |
+| `DELETE` | `/api/certs` | Remove a certificate mapping. |
+
+Body size for admin API requests is capped at 1 MiB. Larger bodies return
+`413`.
+
+### 9.3 Node APIs
+
+These endpoints are not authenticated by the admin cookie.
+
+| Method | Path | Authentication | Purpose |
+|---|---|---|---|
+| `GET` | `/node-api/config` | `Authorization: Bearer <node-token>` | Pull the node's local route table and heartbeat. |
+| `GET` | `/node-config` | shared `NODE_CONFIG_TOKEN` | Legacy static route-file endpoint. |
+
+`/node-api/config` uses the per-node token hash and matches only enabled nodes.
+Headers `X-Node-Hostname`, `X-Node-Version`, `X-Node-Wg-Ip`, and `X-Node-Port`
+update the in-memory heartbeat and view.
+
+### 9.4 Embedded UI
+
+`#[derive(RustEmbed)] #[folder = "frontend/build/"]` embeds the compiled Svelte
+bundle into the Rust binary.
+
+After auth:
+
+- known static asset paths are served from the embedded bundle;
+- unknown paths fall back to `index.html`;
+- the `Content-Type` is inferred with `mime_guess`.
+
+Compression is not applied to admin UI assets because they bypass the proxy
+response pipeline.
+
+Because the UI is embedded at compile time, a frontend change requires:
+
+```bash
+cd frontend && npm run build && cd ..
+cargo build --release
+```
+
+Installing only the new `frontend/build` directory does not change a running
+binary.
+
+---
+
+## 10. Node registry and synchronization
+
+`NodeRegistry` is shared through `Arc<Mutex<Inner>>` and persisted to
+`nodes.json` as pretty JSON with mode `0600`. Only token hashes are stored.
+
+### 10.1 Create
+
+1. Generate a 32-byte random token, hex encoded.
+2. Store its SHA-256 hash.
+3. Generate a unique `node-xxxxxxxx` id.
+4. If a public host was supplied, seed the node's local routes with a static
+   route pointing at `/srv/pingora-node`.
+5. Save the registry.
+6. Return the one-time token and a ready-to-run install command.
+
+The control plane also adds a public route from the node host to
+`wg_ip:port` with `protocol=h1`.
+
+### 10.2 Pull and heartbeat
+
+Every 30 seconds, the node timer runs `pingora-node-sync`:
+
+1. Read `node.env`.
+2. `GET $NODE_CONFIG_URL` with the node bearer token and identity headers.
+3. Validate the response as JSON.
+4. Compare it with `ROUTES_FILE`.
+5. If it changed, install the new file and restart `NODE_SYNC_SERVICE`
+   (`pingora-node.service`).
+
+The pull itself is the heartbeat. There is no separate liveness protocol.
+
+### 10.3 Update
+
+Changing a node's host, WireGuard IP, or port updates the registry and rebuilds
+the public route for the new host. The old public host route is removed. The
+new public route is a plain upstream with `protocol=h1`; any custom public
+route configuration for the old host is not preserved.
+
+### 10.4 Delete and rotate
+
+- Delete removes the node record and its public host route.
+- Token rotation replaces the hash. The old install command stops working on
+  the next pull.
+
+---
+
+## 11. Observability
+
+### 11.1 `/metrics`
+
+`/metrics` is intercepted before host routing. It is available from private or
+loopback clients, or from anyone presenting `METRICS_TOKEN`.
+
+Metrics emitted:
+
+```text
+pingora_build_info{version="..."} 1
+pingora_node_info{node="..."} 1
+pingora_uptime_seconds <seconds>
+pingora_active_connections <count>
+pingora_requests_total <count>
+pingora_route_last_status{host="..."} <status>
+pingora_route_ok{host="..."} <0|1>
+```
+
+`pingora_route_last_status` and `pingora_route_ok` are gauges of the most recent
+request per host, not histograms or counters.
+
+### 11.2 Connection logs
+
+`ConnectionLogger` writes one JSON object per request:
+
+- opaque `id`, node, timestamp, client, method, scheme, host, URI;
+- status, duration, upstream, compression encoding;
+- redacted request and response headers;
+- stripped identity headers;
+- request body byte count and SHA-256, plus optional preview;
+- error string.
+
+The connection id is a truncated SHA-256 over node, client, time, and a random
+nonce. It is never returned in a response header. It exists only as a private
+lookup key.
+
+Logs rotate at UTC midnight. On rotation and startup, files older than
+`CONNECTION_LOG_RETENTION_DAYS` are deleted. Each write is flushed immediately,
+which favors durability over throughput.
+
+`/api/connections?q=` scans the newest files backward and matches only `id`,
+`host`, and `uri`. It does not search headers, body previews, or arbitrary text.
+
+---
