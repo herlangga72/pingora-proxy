@@ -84,6 +84,33 @@ pub async fn handle_admin(
     let method = session.req_header().method.as_str().to_string();
     let query = session.req_header().uri.query().unwrap_or("").to_string();
 
+    // Headless nodes pull their local route table from the control plane.
+    // This endpoint is intentionally separate from the OAuth admin session.
+    if path == "/node-config" {
+        let expected = std::env::var("NODE_CONFIG_TOKEN").unwrap_or_default();
+        let provided = session
+            .req_header()
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if expected.is_empty() || provided != format!("Bearer {}", expected) {
+            return send_response(session, 401, "text/plain", "Unauthorized", &[]).await;
+        }
+        let config_path = std::env::var("NODE_ROUTES_FILE")
+            .unwrap_or_else(|_| "/etc/pingora-proxy/node-routes.json".to_string());
+        match std::fs::read(&config_path) {
+            Ok(body) => {
+                return send_response(session, 200, "application/json", body, &[]).await;
+            }
+            Err(e) => {
+                log::error!("cannot read node routes {config_path}: {e}");
+                return send_response(session, 404, "text/plain", "Node config not found", &[])
+                    .await;
+            }
+        }
+    }
+
     if path == "/auth/login" {
         let state = oauth.sign_session("oauth_state");
         let redirect_uri = format!("https://{}/auth/callback", oauth.admin_host);

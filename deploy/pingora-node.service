@@ -1,0 +1,19 @@
+[Unit]
+Description=Pingora Edge Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pingora
+Group=pingora
+EnvironmentFile=/etc/pingora-proxy/node.env
+ExecStart=/usr/local/bin/pingora-proxy
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

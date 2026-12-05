@@ -50,21 +50,41 @@ fn main() {
 
     my_server.bootstrap();
 
+    let listen_http = std::env::var("LISTEN_HTTP").unwrap_or_else(|_| "0.0.0.0:80".to_string());
+    let listen_https = std::env::var("LISTEN_HTTPS").unwrap_or_else(|_| "0.0.0.0:443".to_string());
+    let tls_enabled = !listen_https.is_empty()
+        && std::env::var("TLS_ENABLED")
+            .map(|v| !matches!(v.as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+    let https_port = if tls_enabled {
+        listen_https
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(443)
+    } else {
+        0
+    };
+
     let mut svc = http_proxy_service(
         &my_server.configuration,
-        proxy::BastionProxy::new(routes_path),
+        proxy::BastionProxy::new(routes_path, https_port),
     );
-    svc.add_tcp("0.0.0.0:80");
+    if !listen_http.is_empty() {
+        svc.add_tcp(&listen_http);
+    }
 
-    let cert_path = std::env::var("TLS_CERT")
-        .unwrap_or_else(|_| "/etc/letsencrypt/live/example.com/fullchain.pem".to_string());
-    let key_path = std::env::var("TLS_KEY")
-        .unwrap_or_else(|_| "/etc/letsencrypt/live/example.com/privkey.pem".to_string());
+    if tls_enabled {
+        let cert_path = std::env::var("TLS_CERT")
+            .unwrap_or_else(|_| "/etc/letsencrypt/live/example.com/fullchain.pem".to_string());
+        let key_path = std::env::var("TLS_KEY")
+            .unwrap_or_else(|_| "/etc/letsencrypt/live/example.com/privkey.pem".to_string());
 
-    let mut tls_settings =
-        TlsSettings::intermediate(&cert_path, &key_path).expect("load TLS cert/key");
-    tls_settings.enable_h2();
-    svc.add_tls_with_settings("0.0.0.0:443", None, tls_settings);
+        let mut tls_settings =
+            TlsSettings::intermediate(&cert_path, &key_path).expect("load TLS cert/key");
+        tls_settings.enable_h2();
+        svc.add_tls_with_settings(&listen_https, None, tls_settings);
+    }
 
     my_server.add_service(svc);
     my_server.run_forever();

@@ -190,10 +190,12 @@ pub struct BastionProxy {
     routes_path: PathBuf,
     oauth: OAuthConfig,
     http_client: reqwest::Client,
+    https_port: u16,
+    trust_forwarded_proto: bool,
 }
 
 impl BastionProxy {
-    pub fn new(routes_path: PathBuf) -> Self {
+    pub fn new(routes_path: PathBuf, https_port: u16) -> Self {
         let routes = load_or_default_routes(&routes_path);
         let oauth = OAuthConfig::from_env();
         let users_path = PathBuf::from("/etc/pingora-proxy/users.json");
@@ -209,6 +211,10 @@ impl BastionProxy {
             routes_path,
             oauth,
             http_client: reqwest::Client::new(),
+            https_port,
+            trust_forwarded_proto: std::env::var("TRUST_FORWARDED_PROTO")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false),
         }
     }
 }
@@ -233,11 +239,24 @@ impl ProxyHttp for BastionProxy {
             .to_string();
         let host_no_port = host.split(':').next().unwrap_or(&host);
 
-        let is_tls = session
-            .server_addr()
-            .and_then(|a| a.as_inet())
-            .map(|a| a.port() == 443)
-            .unwrap_or(true);
+        let is_tls = self.https_port != 0
+            && session
+                .server_addr()
+                .and_then(|a| a.as_inet())
+                .map(|a| a.port() == self.https_port)
+                .unwrap_or(false);
+        // A headless node sits behind the TLS-terminating edge. The edge
+        // already sets this header; only enable this on listeners that are
+        // reachable exclusively from the trusted control plane.
+        let is_tls = is_tls
+            || (self.trust_forwarded_proto
+                && session
+                    .req_header()
+                    .headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.eq_ignore_ascii_case("https"))
+                    .unwrap_or(false));
 
         let is_admin = host_no_port == self.oauth.admin_host;
         let known_route = self.routes.load().contains_key(host_no_port);

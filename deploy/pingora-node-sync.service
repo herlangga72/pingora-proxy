@@ -1,0 +1,8 @@
+[Unit]
+Description=Pull Pingora node routes from control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pingora-node-sync

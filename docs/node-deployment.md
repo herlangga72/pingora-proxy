@@ -1,0 +1,410 @@
+# Headless Edge Nodes and the WireGuard Backbone
+
+This document describes the control-plane / edge-node model used by PingoraOS:
+
+- one public **control plane** (DigitalOcean) terminates TLS, issues certificates,
+  owns DNS-facing routes, and manages nodes;
+- many **headless edge nodes** (home servers, VPS, lab boxes) join over WireGuard;
+- the control plane load-balances public hostnames across node backends;
+- nodes pull their local route table from the control plane, so routes are
+  changed in one place.
+
+The goal is a reusable backbone: deploy one tarball on a new machine, join it to
+the WireGuard mesh, and it becomes a routable backend in minutes.
+
+## Topology
+
+```mermaid
+flowchart LR
+    U[Internet client] -->|TLS 1.3 + X25519MLKEM768| E[Control plane / edge<br/>203.0.113.10]
+    E -->|HTTP over WireGuard<br/>10.8.0.1 -> 10.8.0.2:18080| A[Node A<br/>home-node]
+    E -->|HTTP over WireGuard<br/>10.8.0.1 -> 10.8.0.2:18081| B[Node B<br/>second listener/node]
+    E -->|localhost| L[Control-plane services]
+    A --> S1[Local Docker services<br/>127.0.0.1:5000, :4000, ...]
+    B --> S2[Local services]
+    A -. pull /node-config every 30s .-> E
+```
+
+Public DNS is a wildcard (`*.example.com`) to the control plane. The
+wildcard certificate lives only on the control plane. Nodes only need to serve
+plain HTTP on the WireGuard address; TLS is terminated once at the edge.
+
+## Reference deployment
+
+| Role | Value |
+|---|---|
+| Control plane | `control-plane`, `203.0.113.10` |
+| WireGuard server | `wg0`, `10.8.0.1/20`, UDP `51821` |
+| Home node | `home-node`, `10.8.0.2/32` |
+| Node listeners | `10.8.0.2:18080` (A), `10.8.0.2:18081` (B) |
+| Public node route | `node.example.com` |
+| Public LB route | `lb.example.com` -> A + B |
+| Edge TLS | TLS 1.3, `X25519MLKEM768` hybrid PQ + ECDSA cert |
+| Node transport | plain HTTP inside WireGuard (no double TLS) |
+
+## One-artifact node deployment
+
+Build the bundle on the machine that has the source and Rust toolchain:
+
+```bash
+bash deploy/build-bundle.sh
+# produces pingora-node.tar.gz
+```
+
+Copy it to the new node and run the installer as root:
+
+```bash
+scp pingora-node.tar.gz root@NODE:/tmp/
+ssh root@NODE
+mkdir -p /tmp/pingora-node && tar -xzf /tmp/pingora-node.tar.gz -C /tmp/pingora-node
+cd /tmp/pingora-node
+
+NODE_LISTEN=10.8.0.3:18080 \
+NODE_HOST=node3.example.com \
+STATIC_ROOT=/srv/pingora-node3 \
+NODE_CONFIG_URL=https://proxy-admin.example.com/node-config \
+NODE_CONFIG_TOKEN='<per-node-token>' \
+bash install-node.sh
+```
+
+`install-node.sh` installs:
+
+- `/usr/local/bin/pingora-proxy`
+- `/etc/pingora-proxy/node.env` (0600)
+- `/etc/pingora-proxy/routes.json`
+- `/srv/pingora-nodeN/index.html`
+- `/etc/systemd/system/pingora-node.service`
+- `/usr/local/bin/pingora-node-sync` plus a 30-second timer
+
+The node process runs as `pingora` (override with `NODE_USER`) and binds only
+the WireGuard address.
+
+## WireGuard link
+
+### Control plane side
+
+`/etc/wireguard/wg0.conf` (or systemd-networkd equivalent):
+
+```ini
+[Interface]
+Address = 10.8.0.1/20
+ListenPort = 51821
+PrivateKey = <server-private-key>
+MTU = 1432
+
+[Peer]
+PublicKey = <node-public-key>
+PresharedKey = <optional-32-byte-psk>
+AllowedIPs = 10.8.0.2/32
+```
+
+Open only the WireGuard port publicly:
+
+```bash
+nft add rule inet filter input udp dport 51821 accept
+```
+
+Do **not** expose node ports 18080/18081 publicly.
+
+### Node side (systemd-networkd)
+
+`/etc/systemd/network/90-homelab-server.netdev`:
+
+```ini
+[NetDev]
+Name=homelab-server
+Kind=wireguard
+MTUBytes=1432
+
+[WireGuard]
+PrivateKey=<node-private-key>
+ListenPort=51820
+
+[WireGuardPeer]
+PublicKey=<server-public-key>
+PresharedKey=<optional-32-byte-psk>
+Endpoint=203.0.113.10:51821
+AllowedIPs=10.8.0.1/32
+PersistentKeepalive=15
+```
+
+`/etc/systemd/network/90-homelab-server.network`:
+
+```ini
+[Match]
+Name=homelab-server
+
+[Network]
+Address=10.8.0.2/32
+
+[Route]
+Destination=10.8.0.0/20
+Scope=link
+```
+
+Then:
+
+```bash
+systemctl enable --now systemd-networkd
+networkctl reconfigure homelab-server
+wg show
+```
+
+A healthy peer shows `latest handshake` within 15 seconds and non-zero transfer.
+
+### Verify the data path
+
+From the control plane:
+
+```bash
+curl -H 'Host: node.example.com' \
+     -H 'X-Forwarded-Proto: https' \
+     http://10.8.0.2:18080/
+```
+
+Expected: `200`, the node landing page.
+
+## Control plane -> node configuration
+
+The edge exposes a token-authenticated endpoint on the admin host:
+
+```text
+GET https://proxy-admin.example.com/node-config
+Authorization: Bearer <NODE_CONFIG_TOKEN>
+```
+
+It returns `/etc/pingora-proxy/node-routes.json` on the control plane. On the
+node, `pingora-node-sync.timer` runs every 30 seconds:
+
+1. reads `NODE_CONFIG_URL` and `NODE_CONFIG_TOKEN` from `node.env`;
+2. downloads the JSON;
+3. validates it with `python3 -m json.tool`;
+4. if it changed, atomically installs `/etc/pingora-proxy/routes.json` and
+   restarts `pingora-node.service`.
+
+A node route file maps public hostnames to local services (or static roots):
+
+```json
+{
+  "node.example.com": {
+    "addr": "127.0.0.1:1",
+    "static_root": "/srv/pingora-node"
+  },
+  "app.example.com": {
+    "addr": "127.0.0.1:3000",
+    "tcp_keepalive": true,
+    "idle_timeout_secs": 60
+  }
+}
+```
+
+The control-plane `node-routes.json` is the source of truth. Change it once; the
+node applies it within 30 seconds. This is the MVP of central node control. A
+full multi-tenant registry (per-node tokens, node IDs, health, UI) is the next
+layer.
+
+### Enable the endpoint
+
+On the control plane:
+
+```bash
+# /etc/pingora-proxy/pingora-proxy.env
+NODE_CONFIG_TOKEN=<long-random-token>
+# optional; default:
+NODE_ROUTES_FILE=/etc/pingora-proxy/node-routes.json
+GRACE_PERIOD_SECONDS=10
+```
+
+On the node:
+
+```ini
+NODE_CONFIG_URL=https://proxy-admin.example.com/node-config
+NODE_CONFIG_TOKEN=<same-token>
+NODE_SYNC_SERVICE=pingora-node.service
+```
+
+Then:
+
+```bash
+systemctl restart pingora-proxy        # control plane
+systemctl start pingora-node-sync.service
+journalctl -u pingora-node-sync -n 20
+```
+
+## Public routes and multi-backend load balancing
+
+Routes are a JSON map in `/etc/pingora-proxy/routes.json` on the control plane.
+A single backend:
+
+```json
+"node.example.com": {
+  "addr": "10.8.0.2:18080",
+  "wireguard": true,
+  "protocol": "h1"
+}
+```
+
+Multiple backends with least-connections:
+
+```json
+"lb.example.com": {
+  "addr": "10.8.0.2:18080",
+  "backends": [
+    "10.8.0.2:18080",
+    "10.8.0.2:18081"
+  ],
+  "lb_mode": "least_conn",
+  "wireguard": true,
+  "protocol": "h1",
+  "connect_timeout_ms": 5000,
+  "read_timeout_ms": 30000,
+  "write_timeout_ms": 30000,
+  "idle_timeout_secs": 60,
+  "tcp_keepalive": true
+}
+```
+
+Supported LB modes: `round_robin`, `least_conn`, `ip_hash`, `random`.
+
+Add the route through the authenticated admin API/UI. The data plane reloads
+immediately; no public-edge restart is needed.
+
+The two listeners above can be two ports on one node (for testing) or two
+different WireGuard IPs:
+
+```json
+"backends": ["10.8.0.2:18080", "10.8.0.3:18080"]
+```
+
+That is the multi-node backbone: add a WireGuard peer, run the node installer,
+add its address to the backend list.
+
+## Connection optimization checklist
+
+### WireGuard / path
+
+| Setting | Value | Why |
+|---|---|---|
+| WireGuard MTU | `1432` | PPPoE outer MTU is 1492; 1432 avoids fragmentation and PMTU black holes |
+| `PersistentKeepalive` | `15` | keeps NAT mapping warm; no reconnect stalls |
+| `net.core.rmem_default` / `wmem_default` | `1048576` | 208/256 KB buffers cap a fast tunnel around ~70 Mbps |
+| `net.ipv4.tcp_congestion_control` | `bbr` | better throughput/latency on lossy paths |
+| `net.core.default_qdisc` | `fq` | pacing for BBR |
+| `net.ipv4.tcp_mtu_probing` | `1` | recovers from MTU changes |
+| `net.ipv4.tcp_slow_start_after_idle` | `0` | avoids post-idle throughput collapse |
+
+Measured on the reference 100 Mbps PPPoE line:
+
+- raw line: ~91.7 Mbps (~11.46 MB/s)
+- WireGuard tunnel: ~87.8 Mbps (~10.98 MB/s)
+- overhead: ~4.2% (WireGuard encapsulation)
+- 12.5 MB/s is not reachable on a 100 Mbps line; it needs ~115-120 Mbps delivered
+
+### Proxy / node
+
+- **No TLS on the node.** The node is inside WireGuard and is reached only by the
+  control plane. Double TLS costs CPU and adds latency without security benefit.
+- **Bind the node to the WireGuard IP**, not `0.0.0.0`.
+- **Set `TRUST_FORWARDED_PROTO=1`** on headless nodes; the edge already sets
+  `X-Forwarded-Proto: https`, so the node does not redirect to an HTTPS listener
+  it does not have.
+- **`protocol: "h1"`** for HTTP/1.1 keepalive to nodes. Enable h2 only when the
+  upstream benefits; h1 is simpler and cheaper for many small services.
+- **`tcp_keepalive: true`** and an `idle_timeout_secs` high enough to reuse
+  upstream connections (60s is a good default).
+- **`least_conn`** when nodes/services have unequal capacity; `round_robin` for
+  identical replicas.
+- **`GRACE_PERIOD_SECONDS=10`** on the control plane so systemd restarts do not
+  wait Pingora's 300-second default.
+- **Disable unused node features**:
+  `DISABLE_CLICKHOUSE=1`, `DISABLE_CERT_RENEWAL=1`, `TLS_ENABLED=0`.
+- **Avoid wstunnel for the primary path.** It adds TCP/TLS framing and throughput
+  loss. Keep it only as a fallback when UDP/WireGuard is blocked.
+
+### Post-quantum and DPI
+
+Two separate concerns:
+
+1. **Post-quantum key exchange (implemented at the edge).**
+   The edge negotiates TLS 1.3 with `X25519MLKEM768` by default on OpenSSL 3.5+.
+   Verify:
+
+   ```bash
+   openssl s_client -connect node.example.com:443 \
+     -servername node.example.com -brief </dev/null
+   # Negotiated TLS1.3 group: X25519MLKEM768
+   ```
+
+   This protects the client-to-edge key exchange against future quantum
+   decryption. The certificate is still classical (ECDSA), so authentication is
+   not fully post-quantum; ML-DSA certificates are a later upgrade.
+
+2. **WireGuard link.**
+   Standard WireGuard uses X25519. Add a high-entropy 32-byte `PresharedKey` to
+   both peers for a symmetric post-quantum hedge (the PSK is mixed into the
+   handshake). This does **not** change the packet shape.
+
+   ```bash
+   wg genpsk > /etc/wireguard/node.psk
+   chmod 600 /etc/wireguard/node.psk
+   # add PresharedKey = ... to both peers, then reload
+   ```
+
+3. **ISP/DPI visibility.**
+   Post-quantum crypto does not hide traffic. Direct WireGuard UDP is
+   fingerprintable. To make the transport look like ordinary encrypted traffic,
+   use an obfuscated WireGuard fork (AmneziaWG) or a TLS tunnel (wstunnel over
+   TLS 1.3, ideally with ECH). That trade-off is latency/throughput versus
+   stealth. The recommended order:
+
+   - normal path: WireGuard + PSK (fastest);
+   - blocked path: AmneziaWG with junk/padding (WireGuard-like performance);
+   - last resort: wstunnel/TLS on a dedicated hostname/port (looks like HTTPS,
+     more overhead).
+
+## Adding a new node
+
+1. On the control plane, add a WireGuard peer with the next free address
+   (`10.8.0.3/32`) and an optional PSK.
+2. Configure the node's WireGuard interface (address, peer, keepalive, MTU 1432).
+3. Build/copy `pingora-node.tar.gz`; run `install-node.sh` with a new
+   `NODE_HOST`, `NODE_LISTEN` and `NODE_CONFIG_TOKEN`.
+4. Add the node address to the public route's `backends` list, or add a new
+   hostname route:
+
+   ```json
+   "backends": ["10.8.0.2:18080", "10.8.0.3:18080"]
+   ```
+
+5. Verify:
+
+   ```bash
+   curl -H 'Host: node3.example.com' \
+        -H 'X-Forwarded-Proto: https' \
+        http://10.8.0.3:18080/
+   curl -sk https://lb.example.com/
+   wg show
+   ```
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| `301` from a node | Node lacks `TRUST_FORWARDED_PROTO=1`, or the edge is not sending `X-Forwarded-Proto: https` |
+| `502` from the edge | Node listener not running, wrong WG IP/port, or node firewall blocking the control-plane IP |
+| `401` on `/node-config` | `NODE_CONFIG_TOKEN` differs between edge and node |
+| Node sync does not apply | `systemctl start pingora-node-sync.service`; read `journalctl -u pingora-node-sync`; check DNS/TLS to the admin host |
+| WireGuard handshake missing | Endpoint, public keys, PSK mismatch, or UDP `51821` blocked |
+| Throughput caps near ~70 Mbps | Raise `rmem_default`/`wmem_default`; check MTU and BBR |
+| Restart hangs for minutes | Set `GRACE_PERIOD_SECONDS=10` (old builds default to 300s) |
+
+## Security notes
+
+- Keep `/etc/pingora-proxy/*.env`, `nodes.json`, `node-routes.json`, and
+  WireGuard private/PSK files at `0600`.
+- Bind node listeners to the WireGuard address only.
+- Firewall the node port so only `10.8.0.1` can reach it.
+- Use a distinct token per node in a production registry; the current MVP uses
+  one shared `NODE_CONFIG_TOKEN`.
+- Do not expose the admin host without OAuth/2FA; the node-config endpoint has
+  its own bearer token and should still be restricted to the tunnel/edge.
