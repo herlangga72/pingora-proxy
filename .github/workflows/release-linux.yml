@@ -132,12 +132,7 @@ jobs:
           workspaces: ". -> target"
 
       - name: Download Rust crates
-        run: |
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            cargo fetch --locked --target "${{ matrix.target }}" --features vendored-openssl
-          else
-            cargo fetch --locked --target "${{ matrix.target }}"
-          fi
+        run: cargo fetch --locked
 
       - name: Build
         env:
