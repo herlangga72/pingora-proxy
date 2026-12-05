@@ -192,7 +192,12 @@ async fn resolve_static_path(root: &str, req_path: &str) -> Option<PathBuf> {
     Some(resolved)
 }
 
-async fn serve_static(session: &mut Session, root: &str) -> Result<bool> {
+async fn serve_static(
+    session: &mut Session,
+    root: &str,
+    configured: &[String],
+    gzip: bool,
+) -> Result<bool> {
     let method = session.req_header().method.as_str();
     if method != "GET" && method != "HEAD" {
         return send_response(
@@ -226,10 +231,28 @@ async fn serve_static(session: &mut Session, root: &str) -> Result<bool> {
     let content_type = mime_guess::from_path(&file_path)
         .first_or_octet_stream()
         .to_string();
+    let accept = session
+        .req_header()
+        .headers
+        .get("accept-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let encoding = if meta.len() >= 512 && compress::is_compressible(&content_type) {
+        compress::negotiate(accept, configured, gzip)
+    } else {
+        None
+    };
+    let mut compressor = encoding.and_then(|enc| Encoder::new(enc).ok());
+    let encoding = if compressor.is_some() { encoding } else { None };
     let mut resp = ResponseHeader::build(200, None)?;
     resp.insert_header("Content-Type", content_type.as_str())?;
-    let len = meta.len().to_string();
-    resp.insert_header("Content-Length", len.as_str())?;
+    if let Some(encoding) = encoding {
+        resp.insert_header("Content-Encoding", encoding.as_str())?;
+        resp.insert_header("Vary", "Accept-Encoding")?;
+    } else {
+        let len = meta.len().to_string();
+        resp.insert_header("Content-Length", len.as_str())?;
+    }
     if method == "HEAD" {
         session.write_response_header(Box::new(resp), true).await?;
         return Ok(true);
@@ -249,9 +272,37 @@ async fn serve_static(session: &mut Session, root: &str) -> Result<bool> {
         }
         remaining = remaining.saturating_sub(n as u64);
         buf.truncate(n);
-        let chunk = buf.split().freeze();
-        session.write_response_body(Some(chunk), false).await?;
+        if let Some(encoder) = compressor.as_mut() {
+            let out = encoder.encode(&buf[..n], remaining == 0).map_err(|e| {
+                Error::because(pingora::ErrorType::InternalError, "compress static file", e)
+            })?;
+            if !out.is_empty() {
+                session
+                    .write_response_body(Some(Bytes::from(out)), false)
+                    .await?;
+            }
+            if remaining == 0 {
+                compressor = None;
+            }
+        } else {
+            let chunk = buf.split().freeze();
+            session.write_response_body(Some(chunk), false).await?;
+        }
         buf = BytesMut::with_capacity(STREAM_CHUNK_SIZE);
+    }
+    if let Some(mut encoder) = compressor {
+        let out = encoder.encode(&[], true).map_err(|e| {
+            Error::because(
+                pingora::ErrorType::InternalError,
+                "finish static compression",
+                e,
+            )
+        })?;
+        if !out.is_empty() {
+            session
+                .write_response_body(Some(Bytes::from(out)), false)
+                .await?;
+        }
     }
     session.write_response_body(None, true).await?;
     Ok(true)
@@ -575,7 +626,7 @@ impl ProxyHttp for BastionProxy {
 
                 // Static file serving
                 if let Some(ref root) = cfg.static_root {
-                    return serve_static(session, root).await;
+                    return serve_static(session, root, &cfg.compression, cfg.gzip).await;
                 }
             }
         }

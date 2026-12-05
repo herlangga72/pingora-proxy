@@ -229,8 +229,9 @@ deleting the old one.
 ### Response compression
 
 Routes can advertise Gzip, Deflate, Brotli, or Zstandard. The edge negotiates
-the best encoding the client accepts, streams the compressed body, removes
-`Content-Length`, and adds `Content-Encoding` plus `Vary: Accept-Encoding`.
+the best encoding the client accepts, streams the compressed body (proxied or
+static), removes `Content-Length`, and adds `Content-Encoding` plus
+`Vary: Accept-Encoding`.
 
 Compression is skipped when the upstream already encoded the body, the response
 is ranged, smaller than 512 bytes, marked `no-transform`, or is not text-like
