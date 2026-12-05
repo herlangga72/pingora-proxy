@@ -101,6 +101,7 @@ These endpoints are not authenticated by the admin cookie.
 |---|---|---|---|
 | `GET` | `/node-api/config` | `Authorization: Bearer <node-token>` | Pull the node's local route table and heartbeat. |
 | `GET` | `/node-config` | shared `NODE_CONFIG_TOKEN` | Legacy static route-file endpoint. |
+| `GET` | `/node-enroll/<token>.sh` | one-time token in URL | Download a WireGuard enrollment script exactly once. |
 
 `/node-api/config` uses the per-node token hash and matches only enabled nodes.
 Headers `X-Node-Hostname`, `X-Node-Version`, `X-Node-Wg-Ip`, and `X-Node-Port`
@@ -147,8 +148,9 @@ latest handshake, and whether the tunnel is connected.
 1. Create a WireGuard peer for the supplied `wg_ip` with a generated keypair
    and preshared key, persist it with `wg-quick save`, and write a named
    `wgc-<interface>` metadata file.
-2. Return a ready-to-import WireGuard client config. The private key and PSK
-   are shown once.
+2. Create a one-time enrollment URL, valid for one hour and exactly one
+   download. The URL serves a shell script containing the client private key
+   and PSK, so no private key is returned in the admin API response body.
 3. Generate a 32-byte random token, hex encoded, and store its SHA-256 hash.
 4. Generate a unique `node-xxxxxxxx` id.
 5. If a public host was supplied, seed the node's local routes with a static
@@ -159,6 +161,11 @@ latest handshake, and whether the tunnel is connected.
 The Pingora node agent is not required for routing: the control plane reaches
 the peer's services over WireGuard. The agent is only needed for serving static
 files directly on the node and for agent-based remote management.
+
+The add-node response includes the enrollment URL, a ready-to-run
+`curl -fsSL ... | sudo bash` one-liner, and its expiry. The script checks for
+root, installs `wireguard-tools` if needed, writes `wg0.conf`, and starts
+`wg-quick@wg0`. Reusing the URL returns `410 Gone`.
 
 The control plane also adds a public route from the node host to
 `wg_ip:port` with `protocol=h1`.

@@ -1,7 +1,7 @@
 use crate::config::{CertEntry, OAuthConfig, RouteEntry, UpstreamConfig, UpstreamStatus};
 use crate::nodes::{NodeMeta, NodeRegistry, NodeView};
 use crate::obs::search_connections;
-use crate::{docker, node_manage, terminal, wireguard};
+use crate::{docker, enroll, node_manage, terminal, wireguard};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
@@ -149,6 +149,47 @@ pub async fn handle_admin(
     let path = session.req_header().uri.path().to_string();
     let method = session.req_header().method.as_str().to_string();
     let query = session.req_header().uri.query().unwrap_or("").to_string();
+
+    if let Some(file) = path.strip_prefix("/node-enroll/") {
+        if method != "GET" {
+            return send_response(
+                session,
+                405,
+                "text/plain",
+                "Method Not Allowed",
+                &[("Allow", "GET")],
+            )
+            .await;
+        }
+        let Some(token) = file.strip_suffix(".sh") else {
+            return send_response(session, 404, "text/plain", "Not Found", &[]).await;
+        };
+        if token.len() != 64 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return send_response(session, 404, "text/plain", "Not Found", &[]).await;
+        }
+        let Some(script) = enroll::take(token) else {
+            return send_response(
+                session,
+                410,
+                "text/plain",
+                "This enrollment link has expired or was already used.",
+                &[],
+            )
+            .await;
+        };
+        log::info!("served one-time node enrollment script");
+        return send_response(
+            session,
+            200,
+            "text/x-shellscript; charset=utf-8",
+            script,
+            &[
+                ("Cache-Control", "no-store"),
+                ("Content-Disposition", "attachment; filename=\"pingora-node.sh\""),
+            ],
+        )
+        .await;
+    }
 
     if path == "/node-api/config" {
         let token = session
@@ -690,17 +731,29 @@ pub async fn handle_admin(
         let public_key = peer["public_key"].as_str().unwrap_or("").to_string();
         let private_key = peer["private_key"].as_str().unwrap_or("").to_string();
         let preshared_key = peer["preshared_key"].as_str().unwrap_or("").to_string();
-        let client_config = wireguard::client_config(
+        let client_config = match wireguard::client_config(
             &interface,
             &private_key,
             wg_ip,
             &preshared_key,
-        )
-        .unwrap_or_default();
+        ) {
+            Ok(config) => config,
+            Err(error) => {
+                let _ = wireguard::remove_peer(&serde_json::json!({
+                    "interface": interface,
+                    "public_key": public_key
+                }));
+                return send_response(session, 500, "text/plain", error, &[]).await;
+            }
+        };
         let peer_name = if name.is_empty() { wg_ip } else { name };
         let metadata_file =
             wireguard::write_peer_metadata(&interface, peer_name, &public_key, &private_key)
                 .unwrap_or_default();
+        let (enroll_token, enroll_expires_unix) =
+            enroll::create(enroll::script(&client_config));
+        let enroll_url = enroll::url(&oauth.admin_host, &enroll_token);
+        let enroll_one_liner = enroll::one_liner(&oauth.admin_host, &enroll_token);
 
         let Some((mut view, token)) = nodes.create(name, host, wg_ip, port) else {
             let _ = wireguard::remove_peer(&serde_json::json!({
@@ -733,10 +786,13 @@ pub async fn handle_admin(
             "wireguard": {
                 "interface": interface,
                 "public_key": public_key,
-                "private_key": private_key,
-                "preshared_key": preshared_key,
-                "config": client_config,
                 "metadata_file": metadata_file
+            },
+            "enrollment": {
+                "url": enroll_url,
+                "one_liner": enroll_one_liner,
+                "expires_unix": enroll_expires_unix,
+                "single_use": true
             }
         });
         return send_response(session, 200, "application/json", resp.to_string(), &[]).await;

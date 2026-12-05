@@ -107,7 +107,8 @@ the admin API and used to create a temporary certbot credentials file with mode
 `NodesTab.svelte` owns:
 
 - node creation fields;
-- install command display and copy;
+- one-time enrollment one-liner, URL, expiry, and copy buttons;
+- optional agent install command;
 - online status, route count, and last-seen rendering;
 - enable/disable and delete calls.
 

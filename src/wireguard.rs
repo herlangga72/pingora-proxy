@@ -242,21 +242,44 @@ pub fn peer_links() -> Vec<PeerLink> {
 }
 
 pub fn first_interface() -> Option<String> {
-    peer_links().into_iter().next().map(|link| link.interface)
+    for attempt in 0..10 {
+        if let Some(interface) = peer_links().into_iter().next().map(|link| link.interface) {
+            return Some(interface);
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    None
 }
 
 /// Server public key and listen port for a client config.
 pub fn interface_info(interface: &str) -> Result<(String, u16), String> {
-    let value = status()?;
-    let interfaces = value["interfaces"].as_array().ok_or("no interfaces")?;
-    let iface = interfaces
-        .iter()
-        .find(|iface| iface["name"].as_str() == Some(interface))
-        .ok_or_else(|| format!("interface {interface} not found"))?;
-    Ok((
-        iface["public_key"].as_str().unwrap_or("").to_string(),
-        iface["listen_port"].as_u64().unwrap_or(0) as u16,
-    ))
+    let mut last_error = format!("interface {interface} not found");
+    for attempt in 0..10 {
+        match status() {
+            Ok(value) => {
+                if let Some(iface) = value["interfaces"]
+                    .as_array()
+                    .and_then(|interfaces| {
+                        interfaces
+                            .iter()
+                            .find(|iface| iface["name"].as_str() == Some(interface))
+                    })
+                {
+                    return Ok((
+                        iface["public_key"].as_str().unwrap_or("").to_string(),
+                        iface["listen_port"].as_u64().unwrap_or(0) as u16,
+                    ));
+                }
+            }
+            Err(error) => last_error = error,
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    Err(last_error)
 }
 
 pub fn client_config(
@@ -279,7 +302,7 @@ pub fn client_config(
         format!("PresharedKey = {preshared_key}\n")
     };
     Ok(format!(
-        "[Interface]\nPrivateKey = {private_key}\nAddress = {wg_ip}/32\nDNS = 1.1.1.1, 8.8.8.8\n\n[Peer]\nPublicKey = {server_public}\n{psk_line}Endpoint = {endpoint}\nAllowedIPs = 10.8.0.0/20\nPersistentKeepalive = 25\n"
+        "[Interface]\nPrivateKey = {private_key}\nAddress = {wg_ip}/32\n\n[Peer]\nPublicKey = {server_public}\n{psk_line}Endpoint = {endpoint}\nAllowedIPs = 10.8.0.0/20\nPersistentKeepalive = 25\n"
     ))
 }
 

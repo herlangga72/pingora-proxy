@@ -39,10 +39,12 @@
     const data = await res.json();
     nodes = [...nodes, data.node];
     nodeInstall = data.install;
-    generatedWireguard = data.wireguard || null;
+    generatedWireguard = data.enrollment
+      ? { ...data.enrollment, ...(data.wireguard || {}) }
+      : null;
     nodeName = '';
     nodeHost = '';
-    toast('Node created; copy the WireGuard client config');
+    toast('Node created; copy the one-time enrollment command');
   }
 
   async function delNode(node) {
@@ -105,13 +107,17 @@
   {#if generatedWireguard}
     <div class="install-box" style="margin-bottom:1rem">
       <div class="install-head">
-        <span>WireGuard client config for {generatedWireguard.interface}</span>
-        <button onclick={() => copyText(generatedWireguard.config, 'WireGuard config')} class="btn ghost">Copy config</button>
+        <span>One-time enrollment for {generatedWireguard.interface}</span>
+        <button onclick={() => copyText(generatedWireguard.one_liner, 'Enrollment command')} class="btn ghost">Copy command</button>
       </div>
-      <pre class="cmd log-pre">{generatedWireguard.config || '(config generation failed)'}</pre>
+      <pre class="cmd log-pre">{generatedWireguard.one_liner}</pre>
       <div class="muted" style="margin-top:.4rem">
-        Import this into the peer. The private key and preshared key are shown once.
-        {#if generatedWireguard.metadata_file}Saved as {generatedWireguard.metadata_file}.{/if}
+        Run this on the new node. The link works once, expires in one hour, and contains the private key.
+        {#if generatedWireguard.metadata_file}Peer metadata: {generatedWireguard.metadata_file}.{/if}
+      </div>
+      <div class="install-head" style="margin-top:.6rem">
+        <span class="mono muted">{generatedWireguard.url}</span>
+        <button onclick={() => copyText(generatedWireguard.url, 'Enrollment URL')} class="btn ghost">Copy URL</button>
       </div>
     </div>
   {/if}

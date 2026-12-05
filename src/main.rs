@@ -6,6 +6,7 @@ mod cli;
 mod compress;
 mod config;
 mod docker;
+mod enroll;
 mod nginx_import;
 mod node_manage;
 mod nodes;
