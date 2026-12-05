@@ -15,6 +15,7 @@ hmac = "0.12"
 log = "0.4"
 mime_guess = "2"
 pingora = { version = "0.9", features = ["proxy", "openssl"] }
+rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rust-embed = "8"
 rustc-hash = "2"

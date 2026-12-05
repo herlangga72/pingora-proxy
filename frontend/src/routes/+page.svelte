@@ -5,6 +5,7 @@
   let routes = $state({});
   let certs = $state([]);
   let users = $state([]);
+  let nodes = $state([]);
   let upstreams = $state({});
   let rssMb = $state(0);
   let heapMb = $state(0);
@@ -27,6 +28,11 @@
   let dnsToken = $state('');
   let newEmail = $state('');
   let toastMsg = $state('');
+  let nodeName = $state('');
+  let nodeHost = $state('');
+  let nodeWgIp = $state('10.8.0.');
+  let nodePort = $state(18080);
+  let nodeInstall = $state('');
 
   let isWildcard = $derived(acmeDomain.includes('*'));
 
@@ -42,15 +48,17 @@
   );
 
   onMount(async () => {
-    const [rRes, cRes, sRes, uRes] = await Promise.all([
+    const [rRes, cRes, sRes, uRes, nRes] = await Promise.all([
       fetch('/api/routes'),
       fetch('/api/certs'),
       fetch('/api/status'),
-      fetch('/api/users')
+      fetch('/api/users'),
+      fetch('/api/nodes')
     ]);
     if (rRes.ok) routes = await rRes.json();
     if (cRes.ok) certs = await cRes.json();
     if (uRes.ok) users = await uRes.json();
+    if (nRes.ok) nodes = await nRes.json();
     if (sRes.ok) {
       const s = await sRes.json();
       rssMb = s.rss_mb ?? 0;
@@ -209,6 +217,62 @@
       toast(await res.text());
     }
   }
+
+  async function createNode() {
+    if (!nodeWgIp.trim()) return;
+    const res = await fetch('/api/nodes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: nodeName.trim(),
+        host: nodeHost.trim(),
+        wg_ip: nodeWgIp.trim(),
+        port: Number(nodePort) || 18080
+      })
+    });
+    if (!res.ok) {
+      toast(await res.text());
+      return;
+    }
+    const data = await res.json();
+    nodes = [...nodes, data.node];
+    nodeInstall = data.install;
+    nodeName = '';
+    nodeHost = '';
+    toast('Node created; copy the install command');
+  }
+
+  async function delNode(node) {
+    const res = await fetch('/api/nodes', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: node.id })
+    });
+    if (res.ok) {
+      nodes = nodes.filter((n) => n.id !== node.id);
+      toast(`Deleted ${node.name}`);
+    }
+  }
+
+  async function toggleNode(node) {
+    const res = await fetch('/api/nodes/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: node.id, enabled: !node.enabled })
+    });
+    if (res.ok) {
+      nodes = nodes.map((n) => (n.id === node.id ? { ...n, enabled: !n.enabled } : n));
+    }
+  }
+
+  async function copyInstall() {
+    try {
+      await navigator.clipboard.writeText(nodeInstall);
+      toast('Install command copied');
+    } catch {
+      toast('Copy failed; select the command manually');
+    }
+  }
 </script>
 
 <div class="shell">
@@ -228,6 +292,9 @@
       <button class:active={activeTab === 'certs'} onclick={() => (activeTab = 'certs')}>
         <span>TLS Certs</span><span class="pill">{certs.length}</span>
       </button>
+      <button class:active={activeTab === 'nodes'} onclick={() => (activeTab = 'nodes')}>
+        <span>Nodes</span><span class="pill">{nodes.length}</span>
+      </button>
       <button class:active={activeTab === 'users'} onclick={() => (activeTab = 'users')}>
         <span>Users</span><span class="pill">{users.length}</span>
       </button>
@@ -244,7 +311,7 @@
 
   <div class="content">
     <header class="topbar">
-      <h1>{activeTab === 'routes' ? 'Routing & Upstreams' : activeTab === 'certs' ? 'TLS Certificates' : activeTab === 'users' ? 'Access Control' : 'System Status'}</h1>
+      <h1>{activeTab === 'routes' ? 'Routing & Upstreams' : activeTab === 'certs' ? 'TLS Certificates' : activeTab === 'nodes' ? 'Edge Nodes' : activeTab === 'users' ? 'Access Control' : 'System Status'}</h1>
       {#if toastMsg}
         <div class="toast">{toastMsg}</div>
       {/if}
@@ -333,6 +400,51 @@
             </tbody>
           </table>
         </div>
+      {:else if activeTab === 'nodes'}
+        <div class="card">
+          <div class="form-grid">
+            <input bind:value={nodeName} placeholder="Node name (e.g. home-2)" class="inp" />
+            <input bind:value={nodeHost} placeholder="Public host (e.g. node2.example.com)" class="inp" />
+            <input bind:value={nodeWgIp} placeholder="WireGuard IP" class="inp sm" />
+            <input type="number" bind:value={nodePort} placeholder="Port" class="inp sm" />
+            <button onclick={createNode} class="btn primary">Add Node</button>
+          </div>
+          {#if nodeInstall}
+            <div class="install-box">
+              <div class="install-head">
+                <span>Run on the node from the extracted bundle:</span>
+                <button onclick={copyInstall} class="btn ghost">Copy</button>
+              </div>
+              <pre class="cmd">{nodeInstall}</pre>
+              <div class="muted" style="margin-top:.4rem">The token is shown once. Add the WireGuard peer/config before or after this command.</div>
+            </div>
+          {/if}
+          <table>
+            <thead>
+              <tr><th>Node</th><th>Host</th><th>WG Endpoint</th><th>Status</th><th>Routes</th><th>Last Seen</th><th class="right">Actions</th></tr>
+            </thead>
+            <tbody>
+              {#each nodes as n}
+                <tr>
+                  <td class="bold">{n.name}<div class="muted">{n.id}</div></td>
+                  <td class="mono">{n.host || '—'}</td>
+                  <td class="mono">{n.wg_ip}:{n.port}</td>
+                  <td>
+                    <span class="status" class:ok={n.online} class:err={!n.online}>{n.online ? 'online' : 'offline'}</span>
+                    {#if !n.enabled}<span class="badge">disabled</span>{/if}
+                    <div class="muted">{n.hostname || ''} {n.version || ''}</div>
+                  </td>
+                  <td>{n.routes_count}</td>
+                  <td class="muted">{formatAgo(n.last_seen_unix)}</td>
+                  <td class="right">
+                    <button onclick={() => toggleNode(n)} class="btn ghost">{n.enabled ? 'Disable' : 'Enable'}</button>
+                    <button onclick={() => delNode(n)} class="btn danger">Delete</button>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
       {:else if activeTab === 'users'}
         <div class="card">
           <div class="form-grid">
@@ -415,4 +527,7 @@
   .stat-lbl { font-size: .8rem; color: #64748b; text-transform: uppercase; }
   .stat-val { font-size: 1.25rem; font-weight: 700; color: #fff; margin: .35rem 0 .2rem; }
   .stat-sub { font-size: .8rem; color: #94a3b8; }
+  .install-box { background: #090d16; border: 1px solid #1e293b; border-radius: 8px; padding: .75rem; margin-bottom: 1rem; }
+  .install-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; font-size: .85rem; color: #cbd5e1; margin-bottom: .5rem; }
+  .cmd { margin: 0; white-space: pre-wrap; word-break: break-all; color: #86efac; font-family: ui-monospace, monospace; font-size: .8rem; }
 </style>

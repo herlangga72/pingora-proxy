@@ -1689,6 +1689,7 @@ dependencies = [
  "log",
  "mime_guess",
  "pingora",
+ "rand 0.8.8",
  "reqwest",
  "rust-embed",
  "rustc-hash",

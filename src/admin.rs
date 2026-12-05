@@ -1,4 +1,5 @@
 use crate::config::{CertEntry, OAuthConfig, RouteEntry, UpstreamConfig, UpstreamStatus};
+use crate::nodes::{NodeMeta, NodeRegistry};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
@@ -79,10 +80,42 @@ pub async fn handle_admin(
     routes_path: &PathBuf,
     oauth: &OAuthConfig,
     http_client: &reqwest::Client,
+    nodes: &NodeRegistry,
 ) -> Result<bool> {
     let path = session.req_header().uri.path().to_string();
     let method = session.req_header().method.as_str().to_string();
     let query = session.req_header().uri.query().unwrap_or("").to_string();
+
+    if path == "/node-api/config" {
+        let token = session
+            .req_header()
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        let header = |name: &str| {
+            session
+                .req_header()
+                .headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        };
+        let meta = NodeMeta {
+            hostname: header("x-node-hostname"),
+            version: header("x-node-version"),
+            wg_ip: header("x-node-wg-ip"),
+            port: header("x-node-port").parse().unwrap_or(0),
+        };
+        return match nodes.config(token, meta) {
+            Some((_id, routes)) => {
+                let json = serde_json::to_string(&routes).unwrap_or_else(|_| "{}".to_string());
+                send_response(session, 200, "application/json", json, &[]).await
+            }
+            None => send_response(session, 401, "text/plain", "Unauthorized", &[]).await,
+        };
+    }
 
     // Headless nodes pull their local route table from the control plane.
     // This endpoint is intentionally separate from the OAuth admin session.
@@ -346,6 +379,121 @@ pub async fn handle_admin(
         let guard = routes.load();
         let json = serde_json::to_string(&**guard).unwrap_or_else(|_| "{}".to_string());
         return send_response(session, 200, "application/json", json, &[]).await;
+    }
+
+    if path == "/api/nodes" && method == "GET" {
+        let json = serde_json::to_string(&nodes.list()).unwrap_or_else(|_| "[]".to_string());
+        return send_response(session, 200, "application/json", json, &[]).await;
+    }
+
+    if path == "/api/nodes" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        let name = val["name"].as_str().unwrap_or("").trim();
+        let host = val["host"].as_str().unwrap_or("").trim();
+        let wg_ip = val["wg_ip"].as_str().unwrap_or("").trim();
+        let port = val["port"].as_u64().unwrap_or(18080) as u16;
+        if wg_ip.is_empty() {
+            return send_response(session, 400, "text/plain", "wg_ip is required", &[]).await;
+        }
+        let Some((view, token)) = nodes.create(name, host, wg_ip, port) else {
+            return send_response(session, 500, "text/plain", "create failed", &[]).await;
+        };
+        if !host.is_empty() {
+            let addr = format!("{}:{}", wg_ip, port);
+            let mut cfg = UpstreamConfig::plain(&addr);
+            cfg.wireguard = addr.starts_with("10.8.");
+            cfg.protocol = "h1".to_string();
+            {
+                let _lock = write_lock.lock().await;
+                let mut next = (**routes.load()).clone();
+                next.insert(host.to_string(), cfg);
+                routes.store(Arc::new(next));
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
+                let _ = std::fs::write(routes_path, json);
+            }
+        }
+        let install = if host.is_empty() {
+            format!(
+                "NODE_CONFIG_URL=https://{}/node-api/config NODE_CONFIG_TOKEN={} NODE_LISTEN={}:{} bash install-node.sh",
+                oauth.admin_host, token, wg_ip, port
+            )
+        } else {
+            format!(
+                "NODE_CONFIG_URL=https://{}/node-api/config NODE_CONFIG_TOKEN={} NODE_HOST={} NODE_LISTEN={}:{} bash install-node.sh",
+                oauth.admin_host, token, host, wg_ip, port
+            )
+        };
+        let resp = serde_json::json!({ "node": view, "token": token, "install": install });
+        return send_response(session, 200, "application/json", resp.to_string(), &[]).await;
+    }
+
+    if path == "/api/nodes/routes" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        let Some(id) = val["id"].as_str() else {
+            return send_response(session, 400, "text/plain", "id is required", &[]).await;
+        };
+        let Ok(routes) =
+            serde_json::from_value::<FxHashMap<String, UpstreamConfig>>(val["routes"].clone())
+        else {
+            return send_response(session, 400, "text/plain", "invalid routes", &[]).await;
+        };
+        if !nodes.set_routes(id, routes) {
+            return send_response(session, 404, "text/plain", "node not found", &[]).await;
+        }
+        return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+    }
+
+    if path == "/api/nodes/toggle" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        let Some(id) = val["id"].as_str() else {
+            return send_response(session, 400, "text/plain", "id is required", &[]).await;
+        };
+        let enabled = val["enabled"].as_bool().unwrap_or(true);
+        if !nodes.set_enabled(id, enabled) {
+            return send_response(session, 404, "text/plain", "node not found", &[]).await;
+        }
+        return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+    }
+
+    if path == "/api/nodes" && method == "DELETE" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        let Some(id) = val["id"].as_str() else {
+            return send_response(session, 400, "text/plain", "id is required", &[]).await;
+        };
+        let removed = nodes.delete(id);
+        if let Some(node) = removed {
+            if !node.host.is_empty() {
+                let mut next = (**routes.load()).clone();
+                next.remove(&node.host);
+                routes.store(Arc::new(next));
+                if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
+                    let _ = std::fs::write(routes_path, json);
+                }
+            }
+            return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+        }
+        return send_response(session, 404, "text/plain", "node not found", &[]).await;
     }
 
     if path == "/api/routes" && method == "POST" {

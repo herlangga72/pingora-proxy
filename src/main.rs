@@ -5,6 +5,7 @@ mod admin;
 mod cli;
 mod config;
 mod nginx_import;
+mod nodes;
 mod proxy;
 mod tasks;
 

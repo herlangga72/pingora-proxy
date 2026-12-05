@@ -18,6 +18,10 @@ trap 'rm -f "$tmp"' EXIT
 
 curl -fsS --max-time 10 \
     -H "Authorization: Bearer $NODE_CONFIG_TOKEN" \
+    -H "X-Node-Hostname: $(hostname)" \
+    -H "X-Node-Version: ${NODE_VERSION:-unknown}" \
+    -H "X-Node-Wg-Ip: ${NODE_WG_IP:-}" \
+    -H "X-Node-Port: ${NODE_PORT:-}" \
     "$NODE_CONFIG_URL" -o "$tmp"
 
 python3 -m json.tool "$tmp" >/dev/null

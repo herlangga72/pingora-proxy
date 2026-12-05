@@ -3,6 +3,7 @@ use crate::config::{
     load_or_default_routes, load_or_default_users, LbState, LoadBalanceMode, OAuthConfig,
     UpstreamConfig, UpstreamStatus,
 };
+use crate::nodes::NodeRegistry;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -192,6 +193,7 @@ pub struct BastionProxy {
     http_client: reqwest::Client,
     https_port: u16,
     trust_forwarded_proto: bool,
+    nodes: NodeRegistry,
 }
 
 impl BastionProxy {
@@ -200,6 +202,9 @@ impl BastionProxy {
         let oauth = OAuthConfig::from_env();
         let users_path = PathBuf::from("/etc/pingora-proxy/users.json");
         let users = load_or_default_users(&users_path, &oauth.allowed_emails);
+        let nodes_path = std::env::var("NODES_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/etc/pingora-proxy/nodes.json"));
         Self {
             routes: Arc::new(ArcSwap::from_pointee(routes)),
             users: Arc::new(ArcSwap::from_pointee(users)),
@@ -215,6 +220,7 @@ impl BastionProxy {
             trust_forwarded_proto: std::env::var("TRUST_FORWARDED_PROTO")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
+            nodes: NodeRegistry::load(nodes_path),
         }
     }
 }
@@ -365,6 +371,7 @@ impl ProxyHttp for BastionProxy {
                 &self.routes_path,
                 &self.oauth,
                 &self.http_client,
+                &self.nodes,
             ))
             .catch_unwind()
             .await

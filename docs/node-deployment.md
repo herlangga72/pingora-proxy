@@ -22,7 +22,7 @@ flowchart LR
     E -->|localhost| L[Control-plane services]
     A --> S1[Local Docker services<br/>127.0.0.1:5000, :4000, ...]
     B --> S2[Local services]
-    A -. pull /node-config every 30s .-> E
+    A -. pull /node-api/config every 30s .-> E
 ```
 
 Public DNS is a wildcard (`*.example.com`) to the control plane. The
@@ -67,7 +67,7 @@ cd /tmp/pingora-node
 NODE_LISTEN=10.8.0.3:18080 \
 NODE_HOST=node3.example.com \
 STATIC_ROOT=/srv/pingora-node3 \
-NODE_CONFIG_URL=https://proxy-admin.example.com/node-config \
+NODE_CONFIG_URL=https://proxy-admin.example.com/node-api/config \
 NODE_CONFIG_TOKEN='<per-node-token>' \
 bash install-node.sh
 ```
@@ -174,12 +174,20 @@ Expected: `200`, the node landing page.
 The edge exposes a token-authenticated endpoint on the admin host:
 
 ```text
-GET https://proxy-admin.example.com/node-config
+GET https://proxy-admin.example.com/node-api/config
 Authorization: Bearer <NODE_CONFIG_TOKEN>
+X-Node-Hostname: <hostname>
+X-Node-Version: <version>
+X-Node-Wg-Ip: <wireguard-ip>
+X-Node-Port: <listener-port>
 ```
 
-It returns `/etc/pingora-proxy/node-routes.json` on the control plane. On the
-node, `pingora-node-sync.timer` runs every 30 seconds:
+Nodes are stored in `/etc/pingora-proxy/nodes.json` (0600) on the control
+plane. Each node has its own ID, token hash, WireGuard address/port, public
+host, and local route table. The admin UI creates and manages them. The token
+selects the node, and the pull doubles as a heartbeat. A successful pull marks
+the node online for 45 seconds. On the node, `pingora-node-sync.timer` runs
+every 30 seconds:
 
 1. reads `NODE_CONFIG_URL` and `NODE_CONFIG_TOKEN` from `node.env`;
 2. downloads the JSON;
@@ -203,37 +211,37 @@ A node route file maps public hostnames to local services (or static roots):
 }
 ```
 
-The control-plane `node-routes.json` is the source of truth. Change it once; the
-node applies it within 30 seconds. This is the MVP of central node control. A
-full multi-tenant registry (per-node tokens, node IDs, health, UI) is the next
-layer.
+Change a node's routes once in the control plane; the node applies them within
+30 seconds.
 
-### Enable the endpoint
+### Nodes UI
 
-On the control plane:
+The admin UI has a **Nodes** tab:
 
-```bash
-# /etc/pingora-proxy/pingora-proxy.env
-NODE_CONFIG_TOKEN=<long-random-token>
-# optional; default:
-NODE_ROUTES_FILE=/etc/pingora-proxy/node-routes.json
-GRACE_PERIOD_SECONDS=10
-```
+- **Add Node**: name, public host, WireGuard IP, listener port.
+- The control plane creates the node record, adds the public host route to the
+  data-plane route table, and shows a one-time install command containing the
+  per-node token.
+- The table shows online/offline, hostname/version, WireGuard endpoint, route
+  count, and last-seen time.
+- **Disable** stops config pulls and marks the node offline; **Delete** removes
+  the record and its public host route.
 
-On the node:
+The current create flow still expects the operator to install the WireGuard
+peer/config. The next enrollment step is to accept a node's WireGuard public key
+and a WG config in the UI, have the control plane add the peer and allocate an
+IP/PSK, then return a fully self-configuring install command. The node bundle
+already accepts `NODE_CONFIG_URL`, `NODE_CONFIG_TOKEN`, `NODE_HOST`,
+`NODE_LISTEN`, `NODE_WG_IP`, and `NODE_PORT`.
+
+The node environment is:
 
 ```ini
-NODE_CONFIG_URL=https://proxy-admin.example.com/node-config
-NODE_CONFIG_TOKEN=<same-token>
+NODE_CONFIG_URL=https://proxy-admin.example.com/node-api/config
+NODE_CONFIG_TOKEN=<per-node-token>
+NODE_WG_IP=10.8.0.3
+NODE_PORT=18080
 NODE_SYNC_SERVICE=pingora-node.service
-```
-
-Then:
-
-```bash
-systemctl restart pingora-proxy        # control plane
-systemctl start pingora-node-sync.service
-journalctl -u pingora-node-sync -n 20
 ```
 
 ## Public routes and multi-backend load balancing
@@ -461,7 +469,7 @@ upgrade path prefix secret out of logs.
 |---|---|
 | `301` from a node | Node lacks `TRUST_FORWARDED_PROTO=1`, or the edge is not sending `X-Forwarded-Proto: https` |
 | `502` from the edge | Node listener not running, wrong WG IP/port, or node firewall blocking the control-plane IP |
-| `401` on `/node-config` | `NODE_CONFIG_TOKEN` differs between edge and node |
+| `401` on `/node-api/config` | Node token is wrong, disabled, or the record was deleted |
 | Node sync does not apply | `systemctl start pingora-node-sync.service`; read `journalctl -u pingora-node-sync`; check DNS/TLS to the admin host |
 | WireGuard handshake missing | Endpoint, public keys, PSK mismatch, or UDP `51821` blocked |
 | Tunnel dropped right after editing `wg0.conf` | `wg-quick` reloaded and applied a PSK the peer does not have yet; update the peer PSK or restore `wg0.conf.pre-psk` |
@@ -470,11 +478,11 @@ upgrade path prefix secret out of logs.
 
 ## Security notes
 
-- Keep `/etc/pingora-proxy/*.env`, `nodes.json`, `node-routes.json`, and
-  WireGuard private/PSK files at `0600`.
+- Keep `/etc/pingora-proxy/*.env`, `nodes.json`, and WireGuard private/PSK files
+  at `0600`.
 - Bind node listeners to the WireGuard address only.
 - Firewall the node port so only `10.8.0.1` can reach it.
-- Use a distinct token per node in a production registry; the current MVP uses
-  one shared `NODE_CONFIG_TOKEN`.
-- Do not expose the admin host without OAuth/2FA; the node-config endpoint has
-  its own bearer token and should still be restricted to the tunnel/edge.
+- `nodes.json` stores only token hashes; plaintext tokens are returned once in
+  the install command. Treat that command as a secret.
+- Do not expose the admin host without OAuth/2FA; the node API has its own
+  per-node bearer token and should still be restricted to the tunnel/edge.

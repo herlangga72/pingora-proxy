@@ -6,12 +6,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_SRC="${BIN_SRC:-$SCRIPT_DIR/pingora-proxy}"
 NODE_LISTEN="${NODE_LISTEN:-10.8.0.2:18080}"
-NODE_HOST="${NODE_HOST:-node.example.com}"
+NODE_HOST="${NODE_HOST:-}"
 STATIC_ROOT="${STATIC_ROOT:-/srv/pingora-node}"
 NODE_USER="${NODE_USER:-pingora}"
-NODE_CONFIG_URL="${NODE_CONFIG_URL:-https://proxy-admin.example.com/node-config}"
+NODE_CONFIG_URL="${NODE_CONFIG_URL:-https://proxy-admin.example.com/node-api/config}"
 NODE_CONFIG_TOKEN="${NODE_CONFIG_TOKEN:-}"
 NODE_SYNC_SERVICE="${NODE_SYNC_SERVICE:-pingora-node.service}"
+NODE_WG_IP="${NODE_LISTEN%:*}"
+NODE_PORT="${NODE_LISTEN##*:}"
+NODE_VERSION="${NODE_VERSION:-edge}"
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 [ -x "$BIN_SRC" ] || { echo "missing release binary: $BIN_SRC" >&2; exit 1; }
@@ -32,6 +35,9 @@ SESSION_SECRET=$secret
 DISABLE_CLICKHOUSE=1
 DISABLE_CERT_RENEWAL=1
 TRUST_FORWARDED_PROTO=1
+NODE_WG_IP=$NODE_WG_IP
+NODE_PORT=$NODE_PORT
+NODE_VERSION=$NODE_VERSION
 NODE_CONFIG_URL=$NODE_CONFIG_URL
 NODE_CONFIG_TOKEN=$NODE_CONFIG_TOKEN
 NODE_SYNC_SERVICE=$NODE_SYNC_SERVICE
@@ -40,7 +46,8 @@ EOF
     chmod 0600 /etc/pingora-proxy/node.env
 fi
 
-cat > /etc/pingora-proxy/routes.json <<EOF
+if [ -n "$NODE_HOST" ]; then
+    cat > /etc/pingora-proxy/routes.json <<EOF
 {
   "$NODE_HOST": {
     "addr": "127.0.0.1:1",
@@ -48,6 +55,9 @@ cat > /etc/pingora-proxy/routes.json <<EOF
   }
 }
 EOF
+else
+    echo '{}' > /etc/pingora-proxy/routes.json
+fi
 chmod 0644 /etc/pingora-proxy/routes.json
 
 if [ ! -f "$STATIC_ROOT/index.html" ]; then
