@@ -40,6 +40,7 @@ plain HTTP on the WireGuard address; TLS is terminated once at the edge.
 | Public node route | `node.example.com` |
 | Public LB route | `lb.example.com` -> A + B |
 | Edge TLS | TLS 1.3, `X25519MLKEM768` hybrid PQ + ECDSA cert |
+| WireGuard PSK | enabled on the control-plane <-> home-node peer |
 | Node transport | plain HTTP inside WireGuard (no double TLS) |
 
 ## One-artifact node deployment
@@ -350,6 +351,13 @@ Two separate concerns:
    # add PresharedKey = ... to both peers, then reload
    ```
 
+   The reference deployment has this PSK enabled. Important ordering: apply the
+   new PSK to **both** ends in the same maintenance window. On the control plane,
+   writing `/etc/wireguard/wg0.conf` can cause `wg-quick@wg0` to reload and apply
+   the PSK immediately; if the node still has no PSK, the tunnel drops until the
+   node side is updated. Stage both configs first, then apply the node (or use
+   `wg set ... preshared-key` on both).
+
 3. **ISP/DPI visibility.**
    Post-quantum crypto does not hide traffic. Direct WireGuard UDP is
    fingerprintable. To make the transport look like ordinary encrypted traffic,
@@ -395,6 +403,7 @@ Two separate concerns:
 | `401` on `/node-config` | `NODE_CONFIG_TOKEN` differs between edge and node |
 | Node sync does not apply | `systemctl start pingora-node-sync.service`; read `journalctl -u pingora-node-sync`; check DNS/TLS to the admin host |
 | WireGuard handshake missing | Endpoint, public keys, PSK mismatch, or UDP `51821` blocked |
+| Tunnel dropped right after editing `wg0.conf` | `wg-quick` reloaded and applied a PSK the peer does not have yet; update the peer PSK or restore `wg0.conf.pre-psk` |
 | Throughput caps near ~70 Mbps | Raise `rmem_default`/`wmem_default`; check MTU and BBR |
 | Restart hangs for minutes | Set `GRACE_PERIOD_SECONDS=10` (old builds default to 300s) |
 
