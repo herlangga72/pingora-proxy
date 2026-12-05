@@ -73,7 +73,7 @@ All routes below require a valid admin session unless stated otherwise.
 | `GET` | `/api/status` | RSS, heap, active connections, total requests, uptime, passive upstream status. |
 | `GET` | `/api/connections?q=` | Search private connection logs. |
 | `POST` | `/api/certs/issue` | Run certbot for a single domain or DNS wildcard. |
-| `GET` | `/api/certs` | Read `certs.json`. |
+| `GET` | `/api/certs` | Read certificate mappings from SQLite. |
 | `POST` | `/api/certs` | Add or replace a certificate mapping. |
 | `DELETE` | `/api/certs` | Remove a certificate mapping. |
 | `GET` | `/api/wireguard` | Interfaces, peers, handshakes, and names from the WireGuard config files. |
