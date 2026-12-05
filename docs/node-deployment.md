@@ -216,8 +216,15 @@ Change a node's routes once in the control plane; the node applies them within
 
 ### Routes UI
 
-The **Routes** tab opens a full editor when a row is clicked or **New Route** is
-pressed. It covers every `UpstreamConfig` field: primary address, backends, load
+The **Routes** tab opens the editor when a row is clicked or **Add Upstream** is
+pressed. The editor has two serving modes as tabs: **Proxy upstream** forwards to
+a server, and **Static file server** serves a directory from the edge. A static
+route does not need a real upstream address; the proxy stores
+`127.0.0.1:1` as a placeholder.
+
+Both modes use section tabs so the editor stays short: **Serving**,
+**Compression**, **Limits**, **Access**, and **Headers**. Every
+`UpstreamConfig` field is still available: primary address, backends, load
 balancing mode, TLS/SNI, protocol, timeouts, keepalive, WireGuard, path prefix
 and stripping, request/response headers, body limit, redirects, compression, IP
 allow/block lists, rate limit, and static root.

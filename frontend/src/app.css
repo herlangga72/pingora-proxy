@@ -215,6 +215,14 @@
     @apply bg-teal-50 text-teal-700 ring-1 ring-inset ring-teal-600/15;
   }
 
+  .badge.static {
+    @apply bg-sd-chip text-sd-primary ring-1 ring-inset ring-sd-primary/10;
+  }
+
+  .badge.compression {
+    @apply bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-600/15;
+  }
+
   .status {
     @apply text-xs font-bold;
   }
@@ -272,6 +280,10 @@
     @apply w-full max-w-4xl overflow-hidden rounded-xl border border-sd-line bg-white shadow-2xl shadow-sd-primary/20;
   }
 
+  .modal.wide {
+    @apply max-w-5xl;
+  }
+
   .modal-head {
     @apply flex items-start justify-between gap-4 border-b border-sd-line px-5 py-4;
   }
@@ -282,6 +294,54 @@
 
   .modal-body {
     @apply px-5 py-5;
+  }
+
+  .mode-tabs {
+    @apply mb-5 grid grid-cols-1 gap-2 sm:grid-cols-2;
+  }
+
+  .mode-tab {
+    @apply flex cursor-pointer items-start gap-3 rounded-xl border border-sd-line bg-sd-background/70 p-3.5 text-left transition hover:border-sd-primary/30 hover:bg-sd-soft;
+  }
+
+  .mode-tab.active {
+    @apply border-sd-primary bg-sd-chip ring-1 ring-inset ring-sd-primary/20;
+  }
+
+  .mode-mark {
+    @apply flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white font-display text-xs font-extrabold text-sd-primary ring-1 ring-inset ring-sd-line;
+  }
+
+  .mode-tab.active .mode-mark {
+    @apply bg-sd-primary text-white ring-sd-primary;
+  }
+
+  .mode-tab strong {
+    @apply block text-[12px] font-bold text-sd-text;
+  }
+
+  .mode-tab small {
+    @apply mt-0.5 block text-[10px] font-normal leading-relaxed text-sd-muted;
+  }
+
+  .editor-tabs {
+    @apply mb-4 flex gap-1 overflow-x-auto border-b border-sd-line pb-2;
+  }
+
+  .editor-tab {
+    @apply shrink-0 rounded-lg px-3 py-1.5 text-[11px] font-bold text-sd-muted transition hover:bg-sd-soft hover:text-sd-primary;
+  }
+
+  .editor-tab.active {
+    @apply bg-sd-primary text-white shadow-sm hover:bg-sd-primaryDark hover:text-white;
+  }
+
+  .callout {
+    @apply mt-3 rounded-lg border border-sd-primary/15 bg-sd-chip px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-700;
+  }
+
+  .callout code {
+    @apply rounded bg-white/70 px-1 py-0.5 font-mono text-[10px] text-sd-primary;
   }
 
   .modal-foot {
