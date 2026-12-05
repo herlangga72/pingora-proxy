@@ -1,4 +1,5 @@
 use crate::admin::{handle_admin, send_response};
+use crate::compress::{self, Encoder};
 use crate::config::{
     load_or_default_routes, load_or_default_users, LbState, LoadBalanceMode, OAuthConfig,
     UpstreamConfig, UpstreamStatus,
@@ -84,6 +85,7 @@ pub struct ProxyCtx {
     body_bytes: u64,
     trace: Option<TraceInfo>,
     body_sample: Vec<u8>,
+    compressor: Option<Encoder>,
 }
 
 struct TraceInfo {
@@ -101,6 +103,7 @@ struct TraceInfo {
     stripped_headers: Vec<(String, String)>,
     upstream: String,
     status: u16,
+    compression: String,
 }
 
 fn header_is_sensitive(name: &str) -> bool {
@@ -480,6 +483,7 @@ impl ProxyHttp for BastionProxy {
             stripped_headers: Vec::new(),
             upstream: String::new(),
             status: 0,
+            compression: String::new(),
         });
 
         let is_admin = host_no_port == self.oauth.admin_host;
@@ -631,6 +635,35 @@ impl ProxyHttp for BastionProxy {
         Ok(())
     }
 
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<Option<Duration>> {
+        let Some(encoder) = ctx.compressor.as_mut() else {
+            return Ok(None);
+        };
+        let input = body.take().unwrap_or_default();
+        match encoder.encode(&input, end_of_stream) {
+            Ok(out) => {
+                if !out.is_empty() {
+                    *body = Some(Bytes::from(out));
+                }
+            }
+            Err(err) => {
+                log::error!("response compression failed: {err}");
+                ctx.compressor = None;
+                return Err(Error::new_str("response compression failed"));
+            }
+        }
+        if end_of_stream {
+            ctx.compressor = None;
+        }
+        Ok(None)
+    }
+
     async fn upstream_peer(
         &self,
         session: &mut Session,
@@ -780,6 +813,65 @@ impl ProxyHttp for BastionProxy {
             for (k, v) in &cfg.response_headers {
                 let _ = upstream_response.insert_header(k.clone(), v.as_str());
             }
+            let status = upstream_response.status.as_u16();
+            let accept = session
+                .req_header()
+                .headers
+                .get("accept-encoding")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let content_type = upstream_response
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let already_encoded = upstream_response.headers.contains_key("content-encoding");
+            let has_range = upstream_response.headers.contains_key("content-range");
+            let no_transform = upstream_response
+                .headers
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.to_ascii_lowercase().contains("no-transform"))
+                .unwrap_or(false);
+            let small_body = upstream_response
+                .headers
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|v| v < 512)
+                .unwrap_or(false);
+            let compressible = (200..300).contains(&status)
+                && session.req_header().method.as_str() != "HEAD"
+                && !already_encoded
+                && !has_range
+                && !no_transform
+                && !small_body
+                && compress::is_compressible(content_type);
+            if compressible {
+                if let Some(encoding) = compress::negotiate(accept, &cfg.compression, cfg.gzip) {
+                    if let Ok(encoder) = Encoder::new(encoding) {
+                        upstream_response.remove_header("content-length");
+                        upstream_response.insert_header("Content-Encoding", encoding.as_str())?;
+                        let vary = upstream_response
+                            .headers
+                            .get("vary")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if !vary.to_ascii_lowercase().contains("accept-encoding") {
+                            let vary = if vary.is_empty() {
+                                "Accept-Encoding".to_string()
+                            } else {
+                                format!("{vary}, Accept-Encoding")
+                            };
+                            upstream_response.insert_header("Vary", vary)?;
+                        }
+                        ctx.compressor = Some(encoder);
+                        if let Some(trace) = ctx.trace.as_mut() {
+                            trace.compression = encoding.as_str().to_string();
+                        }
+                    }
+                }
+            }
         }
         let status = upstream_response.status.as_u16();
         let names: Vec<http::HeaderName> = upstream_response.headers.keys().cloned().collect();
@@ -866,6 +958,7 @@ impl ProxyHttp for BastionProxy {
                 "status": status,
                 "duration_ms": duration_ms,
                 "upstream": trace.upstream,
+                "compression": trace.compression,
                 "request_headers": trace.request_headers,
                 "response_headers": trace.response_headers,
                 "stripped_headers": trace.stripped_headers,

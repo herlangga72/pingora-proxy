@@ -308,6 +308,39 @@
     @apply w-full min-w-0;
   }
 
+  .help {
+    @apply text-[10px] font-normal leading-relaxed text-sd-muted;
+  }
+
+  .help code,
+  .option code {
+    @apply rounded bg-slate-100 px-1 py-0.5 font-mono text-[10px] text-sd-primary;
+  }
+
+  .option-grid {
+    @apply mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2;
+  }
+
+  .option-grid.compact {
+    @apply grid-cols-2 lg:grid-cols-4;
+  }
+
+  .option {
+    @apply flex cursor-pointer items-start gap-2 rounded-lg border border-sd-line bg-sd-background/60 p-2.5 text-[12px] text-slate-700 transition-colors hover:border-sd-primary/30 hover:bg-sd-soft;
+  }
+
+  .option input[type='checkbox'] {
+    @apply mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-300 accent-sd-primary;
+  }
+
+  .option strong {
+    @apply block text-[11px] font-bold text-sd-text;
+  }
+
+  .option small {
+    @apply mt-0.5 block text-[10px] font-normal leading-relaxed text-sd-muted;
+  }
+
   .check-row {
     @apply mt-3 flex flex-wrap items-center gap-2;
   }

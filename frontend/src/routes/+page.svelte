@@ -60,6 +60,9 @@
       redirect_url: '',
       redirect_code: '',
       gzip: false,
+      br: false,
+      zstd: false,
+      deflate: false,
       allowed_ips: '',
       blocked_ips: '',
       rate_limit_rps: '',
@@ -68,6 +71,7 @@
   }
 
   function draftFromRoute(h, u) {
+    const configured = new Set(u.compression || (u.gzip ? ['gzip'] : []));
     return {
       host: h,
       addr: u.addr || '',
@@ -89,7 +93,10 @@
       max_body_size_mb: u.max_body_size_mb ?? '',
       redirect_url: u.redirect_url || '',
       redirect_code: u.redirect_code ?? '',
-      gzip: !!u.gzip,
+      gzip: configured.has('gzip') || !!u.gzip,
+      br: configured.has('br') || configured.has('brotli'),
+      zstd: configured.has('zstd'),
+      deflate: configured.has('deflate'),
       allowed_ips: (u.allowed_ips || []).join(', '),
       blocked_ips: (u.blocked_ips || []).join(', '),
       rate_limit_rps: u.rate_limit_rps ?? '',
@@ -142,6 +149,12 @@
       redirect_url: d.redirect_url.trim() || null,
       redirect_code: optionalNum(d.redirect_code),
       gzip: d.gzip,
+      compression: [
+        d.gzip ? 'gzip' : '',
+        d.br ? 'br' : '',
+        d.zstd ? 'zstd' : '',
+        d.deflate ? 'deflate' : ''
+      ].filter(Boolean),
       allowed_ips: splitList(d.allowed_ips),
       blocked_ips: splitList(d.blocked_ips),
       rate_limit_rps: optionalNum(d.rate_limit_rps),
@@ -588,9 +601,18 @@
               <div class="modal-body">
                 <div class="section-title">Target</div>
                 <div class="grid2">
-                  <label class="field">Host<input bind:value={routeDraft.host} placeholder="app.example.com" class="inp" /></label>
-                  <label class="field">Primary upstream<input bind:value={routeDraft.addr} placeholder="10.8.0.2:8080" class="inp" /></label>
-                  <label class="field">Backends, comma or newline separated<textarea bind:value={routeDraft.backends} rows="2" placeholder="10.8.0.2:8080, 10.8.0.3:8080" class="inp"></textarea></label>
+                  <label class="field">Host
+                    <input bind:value={routeDraft.host} placeholder="app.example.com" class="inp" />
+                    <span class="help">Public hostname matched from the request Host header. This is the key for the whole route.</span>
+                  </label>
+                  <label class="field">Primary upstream
+                    <input bind:value={routeDraft.addr} placeholder="10.8.0.2:8080" class="inp" />
+                    <span class="help">Fallback <code>host:port</code>. Used when Backends is empty. Required even for static routes, use a placeholder.</span>
+                  </label>
+                  <label class="field">Backends
+                    <textarea bind:value={routeDraft.backends} rows="2" placeholder="10.8.0.2:8080, 10.8.0.3:8080" class="inp"></textarea>
+                    <span class="help">Optional list of <code>host:port</code> targets. If present, the load balancer picks one per request instead of using Primary upstream.</span>
+                  </label>
                   <label class="field">Load balancing
                     <select bind:value={routeDraft.lb_mode} class="inp">
                       <option value="round_robin">Round robin</option>
@@ -598,6 +620,7 @@
                       <option value="ip_hash">IP hash</option>
                       <option value="random">Random</option>
                     </select>
+                    <span class="help">Round robin rotates. Least connections picks the target with fewest in-flight requests. IP hash keeps one client on one backend. Random picks uniformly.</span>
                   </label>
                   <label class="field">Protocol
                     <select bind:value={routeDraft.protocol} class="inp">
@@ -605,41 +628,59 @@
                       <option value="h2">HTTP/2</option>
                       <option value="h1">HTTP/1.1</option>
                     </select>
+                    <span class="help">Auto probes once and locks HTTP/2 when TLS works, otherwise HTTP/1.1. H2 forces HTTP/2 and requires a TLS upstream. H1 forces HTTP/1.1.</span>
                   </label>
-                  <label class="field">SNI override<input bind:value={routeDraft.sni} placeholder="optional" class="inp" /></label>
-                  <label class="field">Static root<input bind:value={routeDraft.static_root} placeholder="/srv/site" class="inp" /></label>
-                  <label class="field">Path prefix<input bind:value={routeDraft.path_prefix} placeholder="/api" class="inp" /></label>
+                  <label class="field">SNI override
+                    <input bind:value={routeDraft.sni} placeholder="optional" class="inp" />
+                    <span class="help">TLS server name sent to the upstream. Empty uses the backend host. Useful when the upstream certificate does not match its IP.</span>
+                  </label>
+                  <label class="field">Static root
+                    <input bind:value={routeDraft.static_root} placeholder="/srv/site" class="inp" />
+                    <span class="help">Serve files directly from this absolute directory. The upstream is never contacted. Traversal and symlink escapes are blocked.</span>
+                  </label>
+                  <label class="field">Path prefix
+                    <input bind:value={routeDraft.path_prefix} placeholder="/api" class="inp" />
+                    <span class="help">Prefix removed from the forwarded path when Strip prefix is enabled. It does not restrict which paths reach the route.</span>
+                  </label>
                 </div>
-                <div class="check-row">
-                  <label class="chk"><input type="checkbox" bind:checked={routeDraft.tls} /> TLS upstream</label>
-                  <label class="chk"><input type="checkbox" bind:checked={routeDraft.wireguard} /> WireGuard</label>
-                  <label class="chk"><input type="checkbox" bind:checked={routeDraft.tcp_keepalive} /> TCP keepalive</label>
-                  <label class="chk"><input type="checkbox" bind:checked={routeDraft.strip_prefix} /> Strip prefix</label>
-                  <label class="chk"><input type="checkbox" bind:checked={routeDraft.gzip} /> Gzip</label>
+                <div class="option-grid">
+                  <label class="option"><input type="checkbox" bind:checked={routeDraft.tls} /><span><strong>TLS upstream</strong><small>Encrypt the proxy-to-upstream leg. Certificate verification uses SNI or the backend host.</small></span></label>
+                  <label class="option"><input type="checkbox" bind:checked={routeDraft.wireguard} /><span><strong>WireGuard</strong><small>Mark the backend as tunneled. Tightens TCP keepalive for the tunnel. The address must be reachable over WG.</small></span></label>
+                  <label class="option"><input type="checkbox" bind:checked={routeDraft.tcp_keepalive} /><span><strong>TCP keepalive</strong><small>Send keepalive probes so idle upstream sockets stay open.</small></span></label>
+                  <label class="option"><input type="checkbox" bind:checked={routeDraft.strip_prefix} /><span><strong>Strip prefix</strong><small>Remove Path prefix before forwarding, for example <code>/api/x</code> becomes <code>/x</code>.</small></span></label>
                 </div>
+
+                <div class="section-title">Response compression</div>
+                <div class="option-grid compact">
+                  <label class="option"><input type="checkbox" bind:checked={routeDraft.gzip} /><span><strong>Gzip</strong><small>Broad compatibility.</small></span></label>
+                  <label class="option"><input type="checkbox" bind:checked={routeDraft.br} /><span><strong>Brotli</strong><small>Best text ratio for modern browsers.</small></span></label>
+                  <label class="option"><input type="checkbox" bind:checked={routeDraft.zstd} /><span><strong>Zstandard</strong><small>Fast compression with good ratio.</small></span></label>
+                  <label class="option"><input type="checkbox" bind:checked={routeDraft.deflate} /><span><strong>Deflate</strong><small>Legacy zlib fallback.</small></span></label>
+                </div>
+                <div class="help">The proxy negotiates the highest-q encoding the client advertises. It removes Content-Length, adds Content-Encoding and Vary, and skips already-encoded, ranged, small, or non-text responses.</div>
 
                 <div class="section-title">Timeouts and limits</div>
                 <div class="grid4">
-                  <label class="field">Connect ms<input type="number" bind:value={routeDraft.connect_timeout_ms} class="inp" /></label>
-                  <label class="field">Read ms<input type="number" bind:value={routeDraft.read_timeout_ms} class="inp" /></label>
-                  <label class="field">Write ms<input type="number" bind:value={routeDraft.write_timeout_ms} class="inp" /></label>
-                  <label class="field">Idle secs<input type="number" bind:value={routeDraft.idle_timeout_secs} class="inp" /></label>
-                  <label class="field">Max body MB<input type="number" bind:value={routeDraft.max_body_size_mb} placeholder="unlimited" class="inp" /></label>
-                  <label class="field">Rate limit rps<input type="number" bind:value={routeDraft.rate_limit_rps} placeholder="off" class="inp" /></label>
+                  <label class="field">Connect ms<input type="number" bind:value={routeDraft.connect_timeout_ms} class="inp" /><span class="help">Maximum time to establish TCP or TLS to the upstream.</span></label>
+                  <label class="field">Read ms<input type="number" bind:value={routeDraft.read_timeout_ms} class="inp" /><span class="help">Maximum wait for response data from the upstream.</span></label>
+                  <label class="field">Write ms<input type="number" bind:value={routeDraft.write_timeout_ms} class="inp" /><span class="help">Maximum time to write the request body to the upstream.</span></label>
+                  <label class="field">Idle secs<input type="number" bind:value={routeDraft.idle_timeout_secs} class="inp" /><span class="help">How long an idle pooled upstream connection is kept before closing.</span></label>
+                  <label class="field">Max body MB<input type="number" bind:value={routeDraft.max_body_size_mb} placeholder="unlimited" class="inp" /><span class="help">Reject request bodies larger than this. Empty means unlimited.</span></label>
+                  <label class="field">Rate limit rps<input type="number" bind:value={routeDraft.rate_limit_rps} placeholder="off" class="inp" /><span class="help">Reserved field. It is stored but not enforced by this build.</span></label>
                 </div>
 
                 <div class="section-title">Redirect and access</div>
                 <div class="grid2">
-                  <label class="field">Redirect URL<input bind:value={routeDraft.redirect_url} placeholder="https://example.com" class="inp" /></label>
-                  <label class="field">Redirect code<input type="number" bind:value={routeDraft.redirect_code} placeholder="301" class="inp" /></label>
-                  <label class="field">Allowed IPs<textarea bind:value={routeDraft.allowed_ips} rows="2" placeholder="one per line or comma separated" class="inp"></textarea></label>
-                  <label class="field">Blocked IPs<textarea bind:value={routeDraft.blocked_ips} rows="2" placeholder="one per line or comma separated" class="inp"></textarea></label>
+                  <label class="field">Redirect URL<input bind:value={routeDraft.redirect_url} placeholder="https://example.com" class="inp" /><span class="help">Return a redirect instead of proxying. Leave empty to proxy normally.</span></label>
+                  <label class="field">Redirect code<input type="number" bind:value={routeDraft.redirect_code} placeholder="301" class="inp" /><span class="help">HTTP status for the redirect. Defaults to 301 when a URL is set.</span></label>
+                  <label class="field">Allowed IPs<textarea bind:value={routeDraft.allowed_ips} rows="2" placeholder="one per line or comma separated" class="inp"></textarea><span class="help">If non-empty, only these exact client IP strings may use the route.</span></label>
+                  <label class="field">Blocked IPs<textarea bind:value={routeDraft.blocked_ips} rows="2" placeholder="one per line or comma separated" class="inp"></textarea><span class="help">Client IPs denied access. Blocked wins over allowed.</span></label>
                 </div>
 
                 <div class="section-title">Headers, JSON objects</div>
                 <div class="grid2">
-                  <label class="field">Request headers<textarea bind:value={routeDraft.request_headers} rows="5" class="inp mono"></textarea></label>
-                  <label class="field">Response headers<textarea bind:value={routeDraft.response_headers} rows="5" class="inp mono"></textarea></label>
+                  <label class="field">Request headers<textarea bind:value={routeDraft.request_headers} rows="5" class="inp mono"></textarea><span class="help">JSON object merged into the upstream request. Values override client headers, for example <code>&#123;"X-Env":"prod"&#125;</code>.</span></label>
+                  <label class="field">Response headers<textarea bind:value={routeDraft.response_headers} rows="5" class="inp mono"></textarea><span class="help">JSON object injected into the client response. Tag-style, Server, and X-Powered-By headers are stripped afterward.</span></label>
                 </div>
                 <div class="muted" style="margin-top:.5rem">A static route ignores `addr`; keep a placeholder upstream such as `127.0.0.1:1`.</div>
               </div>
@@ -692,6 +733,7 @@
             <input type="number" bind:value={nodePort} placeholder="Port" class="inp sm" />
             <button onclick={createNode} class="btn primary">Add Node</button>
           </div>
+          <div class="help" style="margin:-.6rem 0 1rem">Name is for display. Public host becomes the edge route. WireGuard IP and port are the node listener. The generated install command contains a one-time token.</div>
           {#if nodeInstall}
             <div class="install-box">
               <div class="install-head">
@@ -742,10 +784,10 @@
               <div class="modal-body">
                 <div class="section-title">Identity and endpoint</div>
                 <div class="grid2">
-                  <label class="field">Name<input bind:value={nodeDraft.name} class="inp" /></label>
-                  <label class="field">Public host<input bind:value={nodeDraft.host} class="inp" placeholder="node2.example.com" /></label>
-                  <label class="field">WireGuard IP<input bind:value={nodeDraft.wg_ip} class="inp" /></label>
-                  <label class="field">Listener port<input type="number" bind:value={nodeDraft.port} class="inp" /></label>
+                  <label class="field">Name<input bind:value={nodeDraft.name} class="inp" /><span class="help">Display name in the registry and logs. It does not change routing.</span></label>
+                  <label class="field">Public host<input bind:value={nodeDraft.host} class="inp" placeholder="node2.example.com" /><span class="help">Hostname routed to this node. Changing it moves the public route and removes the old host route.</span></label>
+                  <label class="field">WireGuard IP<input bind:value={nodeDraft.wg_ip} class="inp" /><span class="help">Node address on the WireGuard backbone. Prometheus and the edge connect here.</span></label>
+                  <label class="field">Listener port<input type="number" bind:value={nodeDraft.port} class="inp" /><span class="help">Pingora listener port on that WireGuard address. The public route and monitoring targets use this port.</span></label>
                 </div>
                 <div class="check-row">
                   <button class="btn primary" onclick={saveNodeDetails}>Save Node</button>
@@ -761,6 +803,7 @@
                 <div class="section-title">Node-local routes, JSON</div>
                 <div class="muted" style="margin-bottom:.4rem">This is the route table the node pulls. It maps hostnames to services on that node.</div>
                 <textarea bind:value={nodeRoutesJson} rows="16" class="inp mono" spellcheck="false"></textarea>
+                <div class="help">Each key is a hostname served by this node. Use the same route fields as the edge editor, for example a local upstream or static root. The node applies changes on its next 30-second sync.</div>
                 <div class="check-row" style="margin-top:.75rem">
                   <button class="btn primary" onclick={saveNodeRoutes}>Save Node Routes</button>
                   <button class="btn ghost" onclick={() => (nodeRoutesJson = JSON.stringify(nodeDraft.routes || {}, null, 2))}>Reset</button>
@@ -811,5 +854,3 @@
     </main>
   </div>
 </div>
-
-

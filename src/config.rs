@@ -175,6 +175,8 @@ pub struct UpstreamConfig {
     #[serde(default)]
     pub gzip: bool,
     #[serde(default)]
+    pub compression: Vec<String>,
+    #[serde(default)]
     pub allowed_ips: Vec<String>,
     #[serde(default)]
     pub blocked_ips: Vec<String>,
@@ -227,6 +229,7 @@ impl UpstreamConfig {
             redirect_url: None,
             redirect_code: None,
             gzip: false,
+            compression: Vec::new(),
             allowed_ips: Vec::new(),
             blocked_ips: Vec::new(),
             rate_limit_rps: None,

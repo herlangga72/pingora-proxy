@@ -3,6 +3,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod admin;
 mod cli;
+mod compress;
 mod config;
 mod nginx_import;
 mod nodes;

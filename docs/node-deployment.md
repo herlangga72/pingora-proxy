@@ -219,12 +219,23 @@ Change a node's routes once in the control plane; the node applies them within
 The **Routes** tab opens a full editor when a row is clicked or **New Route** is
 pressed. It covers every `UpstreamConfig` field: primary address, backends, load
 balancing mode, TLS/SNI, protocol, timeouts, keepalive, WireGuard, path prefix
-and stripping, request/response headers, body limit, redirects, gzip, IP
+and stripping, request/response headers, body limit, redirects, compression, IP
 allow/block lists, rate limit, and static root.
 
 Saves send the complete route object, so editing one field no longer resets
 advanced settings. Renaming a host moves the route by creating the new host and
 deleting the old one.
+
+### Response compression
+
+Routes can advertise Gzip, Deflate, Brotli, or Zstandard. The edge negotiates
+the best encoding the client accepts, streams the compressed body, removes
+`Content-Length`, and adds `Content-Encoding` plus `Vary: Accept-Encoding`.
+
+Compression is skipped when the upstream already encoded the body, the response
+is ranged, smaller than 512 bytes, marked `no-transform`, or is not text-like
+(HTML, CSS, JS, JSON, XML, SVG, WASM). The legacy `gzip: true` route field still
+means Gzip-only, so existing routes keep working without a config change.
 
 ### Nodes UI
 
