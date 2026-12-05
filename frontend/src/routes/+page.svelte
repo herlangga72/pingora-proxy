@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import '../app.css';
 
   let activeTab = $state('routes');
   let routes = $state({});
@@ -13,12 +14,6 @@
   let totalReqs = $state(0);
   let uptimeSecs = $state(0);
   let filter = $state('');
-  let host = $state('');
-  let addr = $state('');
-  let wireguard = $state(false);
-  let tls = $state(false);
-  let readTimeoutMs = $state(30000);
-  let protocol = $state('auto');
   let cPat = $state('');
   let cCert = $state('');
   let cKey = $state('');
@@ -33,6 +28,126 @@
   let nodeWgIp = $state('10.8.0.');
   let nodePort = $state(18080);
   let nodeInstall = $state('');
+  let showRouteEditor = $state(false);
+  let editingHost = $state('');
+  let routeDraft = $state(blankRouteDraft());
+  let showNodeEditor = $state(false);
+  let nodeDraft = $state({});
+  let nodeRoutesJson = $state('{}');
+  let connQuery = $state('');
+  let connResults = $state([]);
+
+  function blankRouteDraft() {
+    return {
+      host: '',
+      addr: '',
+      backends: '',
+      lb_mode: 'round_robin',
+      tls: false,
+      sni: '',
+      wireguard: false,
+      protocol: 'auto',
+      connect_timeout_ms: 5000,
+      read_timeout_ms: 30000,
+      write_timeout_ms: 30000,
+      idle_timeout_secs: 60,
+      tcp_keepalive: true,
+      path_prefix: '',
+      strip_prefix: false,
+      request_headers: '{}',
+      response_headers: '{}',
+      max_body_size_mb: '',
+      redirect_url: '',
+      redirect_code: '',
+      gzip: false,
+      allowed_ips: '',
+      blocked_ips: '',
+      rate_limit_rps: '',
+      static_root: ''
+    };
+  }
+
+  function draftFromRoute(h, u) {
+    return {
+      host: h,
+      addr: u.addr || '',
+      backends: (u.backends || []).join(', '),
+      lb_mode: u.lb_mode || 'round_robin',
+      tls: !!u.tls,
+      sni: u.sni || '',
+      wireguard: !!u.wireguard,
+      protocol: u.protocol || 'auto',
+      connect_timeout_ms: u.connect_timeout_ms ?? 5000,
+      read_timeout_ms: u.read_timeout_ms ?? 30000,
+      write_timeout_ms: u.write_timeout_ms ?? 30000,
+      idle_timeout_secs: u.idle_timeout_secs ?? 60,
+      tcp_keepalive: u.tcp_keepalive ?? true,
+      path_prefix: u.path_prefix || '',
+      strip_prefix: !!u.strip_prefix,
+      request_headers: JSON.stringify(u.request_headers || {}, null, 2),
+      response_headers: JSON.stringify(u.response_headers || {}, null, 2),
+      max_body_size_mb: u.max_body_size_mb ?? '',
+      redirect_url: u.redirect_url || '',
+      redirect_code: u.redirect_code ?? '',
+      gzip: !!u.gzip,
+      allowed_ips: (u.allowed_ips || []).join(', '),
+      blocked_ips: (u.blocked_ips || []).join(', '),
+      rate_limit_rps: u.rate_limit_rps ?? '',
+      static_root: u.static_root || ''
+    };
+  }
+
+  function splitList(value) {
+    return value
+      .split(/[\s,]+/)
+      .map((v) => v.trim())
+      .filter(Boolean);
+  }
+
+  function parseMapJson(value, label) {
+    if (!value.trim()) return {};
+    try {
+      const parsed = JSON.parse(value);
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error('not an object');
+      return Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, String(v)]));
+    } catch {
+      throw new Error(`${label} must be a JSON object`);
+    }
+  }
+
+  function buildUpstream(d) {
+    const num = (v, fallback) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    const optionalNum = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
+    return {
+      addr: d.addr.trim(),
+      backends: splitList(d.backends),
+      lb_mode: d.lb_mode,
+      tls: d.tls,
+      sni: d.sni.trim(),
+      connect_timeout_ms: num(d.connect_timeout_ms, 5000),
+      read_timeout_ms: num(d.read_timeout_ms, 30000),
+      write_timeout_ms: num(d.write_timeout_ms, 30000),
+      idle_timeout_secs: num(d.idle_timeout_secs, 60),
+      tcp_keepalive: d.tcp_keepalive,
+      wireguard: d.wireguard,
+      protocol: d.protocol,
+      path_prefix: d.path_prefix.trim() || null,
+      strip_prefix: d.strip_prefix,
+      request_headers: parseMapJson(d.request_headers, 'Request headers'),
+      response_headers: parseMapJson(d.response_headers, 'Response headers'),
+      max_body_size_mb: optionalNum(d.max_body_size_mb),
+      redirect_url: d.redirect_url.trim() || null,
+      redirect_code: optionalNum(d.redirect_code),
+      gzip: d.gzip,
+      allowed_ips: splitList(d.allowed_ips),
+      blocked_ips: splitList(d.blocked_ips),
+      rate_limit_rps: optionalNum(d.rate_limit_rps),
+      static_root: d.static_root.trim() || null
+    };
+  }
 
   let isWildcard = $derived(acmeDomain.includes('*'));
 
@@ -78,27 +193,49 @@
     return `${Math.floor(diff / 3600)}h ago`;
   }
 
+  function openNewRoute() {
+    editingHost = '';
+    routeDraft = blankRouteDraft();
+    showRouteEditor = true;
+  }
+
   async function saveRoute() {
-    if (!host.trim() || !addr.trim()) return;
-    const h = host.trim();
-    const a = addr.trim();
+    const h = routeDraft.host.trim();
+    if (!h || !routeDraft.addr.trim()) {
+      toast('Host and upstream address are required');
+      return;
+    }
+    let upstream;
+    try {
+      upstream = buildUpstream(routeDraft);
+    } catch (err) {
+      toast(err.message);
+      return;
+    }
     const res = await fetch('/api/routes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        host: h,
-        upstream: { addr: a, wireguard, tls, read_timeout_ms: Number(readTimeoutMs) || 30000, protocol }
-      })
+      body: JSON.stringify({ host: h, upstream })
     });
-    if (res.ok) {
-      routes = { ...routes, [h]: { addr: a, tls, read_timeout_ms: Number(readTimeoutMs) || 30000, wireguard, protocol } };
-      toast(`Saved ${h}`);
-      host = '';
-      addr = '';
+    if (!res.ok) {
+      toast(await res.text());
+      return;
     }
+    if (editingHost && editingHost !== h) {
+      await fetch('/api/routes', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: editingHost })
+      });
+    }
+    const next = await fetch('/api/routes');
+    if (next.ok) routes = await next.json();
+    toast(`Saved ${h}`);
+    showRouteEditor = false;
   }
 
   async function delRoute(h) {
+    if (!confirm(`Delete route ${h}?`)) return;
     const res = await fetch('/api/routes', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
@@ -125,12 +262,9 @@
   }
 
   function editRoute(h, u) {
-    host = h;
-    addr = u.addr;
-    wireguard = !!u.wireguard;
-    tls = !!u.tls;
-    readTimeoutMs = u.read_timeout_ms || 30000;
-    protocol = u.protocol || 'auto';
+    editingHost = h;
+    routeDraft = draftFromRoute(h, u);
+    showRouteEditor = true;
   }
 
   async function issueAcme() {
@@ -178,6 +312,7 @@
   }
 
   async function delCert(pattern) {
+    if (!confirm(`Delete certificate mapping ${pattern}?`)) return;
     const res = await fetch('/api/certs', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
@@ -205,6 +340,7 @@
   }
 
   async function delUser(email) {
+    if (!confirm(`Remove access for ${email}?`)) return;
     const res = await fetch('/api/users', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
@@ -243,6 +379,7 @@
   }
 
   async function delNode(node) {
+    if (!confirm(`Delete node ${node.name}? Its public route will also be removed.`)) return;
     const res = await fetch('/api/nodes', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
@@ -271,6 +408,85 @@
       toast('Install command copied');
     } catch {
       toast('Copy failed; select the command manually');
+    }
+  }
+
+  function openNode(node) {
+    nodeDraft = {
+      id: node.id,
+      name: node.name,
+      host: node.host || '',
+      wg_ip: node.wg_ip || '',
+      port: node.port || 18080,
+      routes: node.routes || {}
+    };
+    nodeRoutesJson = JSON.stringify(node.routes || {}, null, 2);
+    showNodeEditor = true;
+  }
+
+  async function saveNodeDetails() {
+    const res = await fetch('/api/nodes/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(nodeDraft)
+    });
+    if (!res.ok) {
+      toast(await res.text());
+      return;
+    }
+    const data = await res.json();
+    nodes = nodes.map((n) => (n.id === data.node.id ? data.node : n));
+    toast(`Saved node ${data.node.name}`);
+  }
+
+  async function saveNodeRoutes() {
+    let parsed;
+    try {
+      parsed = JSON.parse(nodeRoutesJson);
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error('Routes must be a JSON object');
+    } catch (err) {
+      toast(err.message);
+      return;
+    }
+    const res = await fetch('/api/nodes/routes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: nodeDraft.id, routes: parsed })
+    });
+    if (!res.ok) {
+      toast(await res.text());
+      return;
+    }
+    nodes = nodes.map((n) => (n.id === nodeDraft.id ? { ...n, routes: parsed, routes_count: Object.keys(parsed).length } : n));
+    nodeDraft = { ...nodeDraft, routes: parsed };
+    toast('Node routes saved');
+  }
+
+  async function rotateNodeToken() {
+    if (!confirm('Rotate this node token? The node will need the new install command.')) return;
+    const res = await fetch('/api/nodes/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: nodeDraft.id })
+    });
+    if (!res.ok) {
+      toast(await res.text());
+      return;
+    }
+    const data = await res.json();
+    nodes = nodes.map((n) => (n.id === data.node.id ? data.node : n));
+    nodeInstall = data.install;
+    toast('Token rotated; copy the new install command');
+  }
+
+  async function searchConnections() {
+    if (!connQuery.trim()) return;
+    const res = await fetch(`/api/connections?q=${encodeURIComponent(connQuery.trim())}`);
+    if (res.ok) {
+      connResults = await res.json();
+      toast(connResults.length ? `${connResults.length} match(es)` : 'No matches');
+    } else {
+      toast(await res.text());
     }
   }
 </script>
@@ -320,21 +536,9 @@
     <main class="main">
       {#if activeTab === 'routes'}
         <div class="card">
-          <div class="toolbar">
+          <div class="toolbar toolbar-row">
             <input bind:value={filter} placeholder="Filter host or upstream..." class="inp search" />
-          </div>
-          <div class="form-grid">
-            <input bind:value={host} placeholder="Host (e.g. app.example.com)" class="inp" />
-            <input bind:value={addr} placeholder="Upstream (e.g. 10.8.0.2:8080)" class="inp" />
-            <input type="number" bind:value={readTimeoutMs} placeholder="Timeout ms" class="inp sm" />
-            <select bind:value={protocol} class="inp sm">
-              <option value="auto">Auto</option>
-              <option value="h2">HTTP/2</option>
-              <option value="h1">HTTP/1.1</option>
-            </select>
-            <label class="chk"><input type="checkbox" bind:checked={tls} /> TLS</label>
-            <label class="chk"><input type="checkbox" bind:checked={wireguard} /> WG</label>
-            <button onclick={saveRoute} class="btn primary">Save</button>
+            <button onclick={openNewRoute} class="btn primary">New Route</button>
           </div>
           <table>
             <thead>
@@ -349,6 +553,10 @@
                     <span class="mono">{u.addr}</span>
                     <span class="badge">{u.tls ? 'TLS' : 'TCP'}</span>
                     {#if u.wireguard}<span class="badge wg">WG</span>{/if}
+                    {#if u.backends?.length}<span class="badge">{u.backends.length} backends</span>{/if}
+                    {#if u.lb_mode}<span class="badge">{u.lb_mode}</span>{/if}
+                    {#if u.static_root}<span class="badge">static</span>{/if}
+                    {#if u.redirect_url}<span class="badge">redirect</span>{/if}
                   </td>
                   <td>
                     {#if st}
@@ -367,6 +575,81 @@
             </tbody>
           </table>
         </div>
+        {#if showRouteEditor}
+          <div class="modal-backdrop" onclick={() => (showRouteEditor = false)}>
+            <div class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
+              <div class="modal-head">
+                <div>
+                  <div class="modal-title">{editingHost ? `Edit ${editingHost}` : 'New route'}</div>
+                  <div class="muted">All fields are preserved when saving.</div>
+                </div>
+                <button class="btn ghost" onclick={() => (showRouteEditor = false)}>Close</button>
+              </div>
+              <div class="modal-body">
+                <div class="section-title">Target</div>
+                <div class="grid2">
+                  <label class="field">Host<input bind:value={routeDraft.host} placeholder="app.example.com" class="inp" /></label>
+                  <label class="field">Primary upstream<input bind:value={routeDraft.addr} placeholder="10.8.0.2:8080" class="inp" /></label>
+                  <label class="field">Backends, comma or newline separated<textarea bind:value={routeDraft.backends} rows="2" placeholder="10.8.0.2:8080, 10.8.0.3:8080" class="inp"></textarea></label>
+                  <label class="field">Load balancing
+                    <select bind:value={routeDraft.lb_mode} class="inp">
+                      <option value="round_robin">Round robin</option>
+                      <option value="least_conn">Least connections</option>
+                      <option value="ip_hash">IP hash</option>
+                      <option value="random">Random</option>
+                    </select>
+                  </label>
+                  <label class="field">Protocol
+                    <select bind:value={routeDraft.protocol} class="inp">
+                      <option value="auto">Auto</option>
+                      <option value="h2">HTTP/2</option>
+                      <option value="h1">HTTP/1.1</option>
+                    </select>
+                  </label>
+                  <label class="field">SNI override<input bind:value={routeDraft.sni} placeholder="optional" class="inp" /></label>
+                  <label class="field">Static root<input bind:value={routeDraft.static_root} placeholder="/srv/site" class="inp" /></label>
+                  <label class="field">Path prefix<input bind:value={routeDraft.path_prefix} placeholder="/api" class="inp" /></label>
+                </div>
+                <div class="check-row">
+                  <label class="chk"><input type="checkbox" bind:checked={routeDraft.tls} /> TLS upstream</label>
+                  <label class="chk"><input type="checkbox" bind:checked={routeDraft.wireguard} /> WireGuard</label>
+                  <label class="chk"><input type="checkbox" bind:checked={routeDraft.tcp_keepalive} /> TCP keepalive</label>
+                  <label class="chk"><input type="checkbox" bind:checked={routeDraft.strip_prefix} /> Strip prefix</label>
+                  <label class="chk"><input type="checkbox" bind:checked={routeDraft.gzip} /> Gzip</label>
+                </div>
+
+                <div class="section-title">Timeouts and limits</div>
+                <div class="grid4">
+                  <label class="field">Connect ms<input type="number" bind:value={routeDraft.connect_timeout_ms} class="inp" /></label>
+                  <label class="field">Read ms<input type="number" bind:value={routeDraft.read_timeout_ms} class="inp" /></label>
+                  <label class="field">Write ms<input type="number" bind:value={routeDraft.write_timeout_ms} class="inp" /></label>
+                  <label class="field">Idle secs<input type="number" bind:value={routeDraft.idle_timeout_secs} class="inp" /></label>
+                  <label class="field">Max body MB<input type="number" bind:value={routeDraft.max_body_size_mb} placeholder="unlimited" class="inp" /></label>
+                  <label class="field">Rate limit rps<input type="number" bind:value={routeDraft.rate_limit_rps} placeholder="off" class="inp" /></label>
+                </div>
+
+                <div class="section-title">Redirect and access</div>
+                <div class="grid2">
+                  <label class="field">Redirect URL<input bind:value={routeDraft.redirect_url} placeholder="https://example.com" class="inp" /></label>
+                  <label class="field">Redirect code<input type="number" bind:value={routeDraft.redirect_code} placeholder="301" class="inp" /></label>
+                  <label class="field">Allowed IPs<textarea bind:value={routeDraft.allowed_ips} rows="2" placeholder="one per line or comma separated" class="inp"></textarea></label>
+                  <label class="field">Blocked IPs<textarea bind:value={routeDraft.blocked_ips} rows="2" placeholder="one per line or comma separated" class="inp"></textarea></label>
+                </div>
+
+                <div class="section-title">Headers, JSON objects</div>
+                <div class="grid2">
+                  <label class="field">Request headers<textarea bind:value={routeDraft.request_headers} rows="5" class="inp mono"></textarea></label>
+                  <label class="field">Response headers<textarea bind:value={routeDraft.response_headers} rows="5" class="inp mono"></textarea></label>
+                </div>
+                <div class="muted" style="margin-top:.5rem">A static route ignores `addr`; keep a placeholder upstream such as `127.0.0.1:1`.</div>
+              </div>
+              <div class="modal-foot">
+                <button class="btn ghost" onclick={() => (showRouteEditor = false)}>Cancel</button>
+                <button class="btn primary" onclick={saveRoute}>Save Route</button>
+              </div>
+            </div>
+          </div>
+        {/if}
       {:else if activeTab === 'certs'}
         <div class="card">
           <div class="form-grid" style="padding-bottom:1rem;border-bottom:1px solid #1e293b;margin-bottom:1rem">
@@ -425,7 +708,7 @@
             </thead>
             <tbody>
               {#each nodes as n}
-                <tr>
+                <tr onclick={() => openNode(n)} class="row-click">
                   <td class="bold">{n.name}<div class="muted">{n.id}</div></td>
                   <td class="mono">{n.host || '—'}</td>
                   <td class="mono">{n.wg_ip}:{n.port}</td>
@@ -437,14 +720,55 @@
                   <td>{n.routes_count}</td>
                   <td class="muted">{formatAgo(n.last_seen_unix)}</td>
                   <td class="right">
-                    <button onclick={() => toggleNode(n)} class="btn ghost">{n.enabled ? 'Disable' : 'Enable'}</button>
-                    <button onclick={() => delNode(n)} class="btn danger">Delete</button>
+                    <button onclick={(e) => { e.stopPropagation(); openNode(n); }} class="btn ghost">Manage</button>
+                    <button onclick={(e) => { e.stopPropagation(); toggleNode(n); }} class="btn ghost">{n.enabled ? 'Disable' : 'Enable'}</button>
+                    <button onclick={(e) => { e.stopPropagation(); delNode(n); }} class="btn danger">Delete</button>
                   </td>
                 </tr>
               {/each}
             </tbody>
           </table>
         </div>
+        {#if showNodeEditor}
+          <div class="modal-backdrop" onclick={() => (showNodeEditor = false)}>
+            <div class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
+              <div class="modal-head">
+                <div>
+                  <div class="modal-title">Node {nodeDraft.name}</div>
+                  <div class="muted">{nodeDraft.id}</div>
+                </div>
+                <button class="btn ghost" onclick={() => (showNodeEditor = false)}>Close</button>
+              </div>
+              <div class="modal-body">
+                <div class="section-title">Identity and endpoint</div>
+                <div class="grid2">
+                  <label class="field">Name<input bind:value={nodeDraft.name} class="inp" /></label>
+                  <label class="field">Public host<input bind:value={nodeDraft.host} class="inp" placeholder="node2.example.com" /></label>
+                  <label class="field">WireGuard IP<input bind:value={nodeDraft.wg_ip} class="inp" /></label>
+                  <label class="field">Listener port<input type="number" bind:value={nodeDraft.port} class="inp" /></label>
+                </div>
+                <div class="check-row">
+                  <button class="btn primary" onclick={saveNodeDetails}>Save Node</button>
+                  <button class="btn ghost" onclick={rotateNodeToken}>Rotate Token</button>
+                </div>
+                {#if nodeInstall}
+                  <div class="install-box" style="margin-top:1rem">
+                    <div class="install-head"><span>New one-time install command</span><button class="btn ghost" onclick={copyInstall}>Copy</button></div>
+                    <pre class="cmd">{nodeInstall}</pre>
+                  </div>
+                {/if}
+
+                <div class="section-title">Node-local routes, JSON</div>
+                <div class="muted" style="margin-bottom:.4rem">This is the route table the node pulls. It maps hostnames to services on that node.</div>
+                <textarea bind:value={nodeRoutesJson} rows="16" class="inp mono" spellcheck="false"></textarea>
+                <div class="check-row" style="margin-top:.75rem">
+                  <button class="btn primary" onclick={saveNodeRoutes}>Save Node Routes</button>
+                  <button class="btn ghost" onclick={() => (nodeRoutesJson = JSON.stringify(nodeDraft.routes || {}, null, 2))}>Reset</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        {/if}
       {:else if activeTab === 'users'}
         <div class="card">
           <div class="form-grid">
@@ -470,64 +794,22 @@
           <div class="stat-card"><div class="stat-lbl">Uptime</div><div class="stat-val">{Math.floor(uptimeSecs / 3600)}h {Math.floor((uptimeSecs % 3600) / 60)}m</div><div class="stat-sub">jemalloc + ArcSwap</div></div>
           <div class="stat-card"><div class="stat-lbl">TLS Auto-Renewal</div><div class="stat-val">Active (&lt; 30d)</div><div class="stat-sub">Google OAuth 2.0 (24h)</div></div>
         </div>
+        <div class="card" style="margin-top:1rem">
+          <div class="section-title">Connection lookup</div>
+          <div class="muted" style="margin-bottom:.6rem">Search the private daily logs by opaque connection id, host, or URI.</div>
+          <div class="toolbar-row">
+            <input bind:value={connQuery} placeholder="connection id, host, or URI" class="inp search" onkeydown={(e) => e.key === 'Enter' && searchConnections()} />
+            <button class="btn primary" onclick={searchConnections}>Search</button>
+          </div>
+          {#if connResults.length}
+            <pre class="cmd" style="max-height:28rem;overflow:auto;margin-top:.75rem">{JSON.stringify(connResults, null, 2)}</pre>
+          {:else}
+            <div class="muted" style="margin-top:.75rem">No results loaded.</div>
+          {/if}
+        </div>
       {/if}
     </main>
   </div>
 </div>
 
-<style>
-  .shell { display: flex; min-height: 100vh; background: #090d16; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; }
-  .sidebar { width: 220px; background: #0f172a; border-right: 1px solid #1e293b; display: flex; flex-direction: column; padding: 1.25rem 1rem; }
-  .brand { display: flex; align-items: center; gap: .75rem; padding: 0 .5rem 1.5rem; border-bottom: 1px solid #1e293b; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 8px #22c55e; }
-  .brand-title { font-weight: 700; font-size: 1rem; color: #fff; }
-  .brand-sub { font-size: .75rem; color: #64748b; }
-  .nav { display: flex; flex-direction: column; gap: .35rem; margin-top: 1.25rem; flex: 1; }
-  .nav button { display: flex; justify-content: space-between; align-items: center; padding: .6rem .75rem; border-radius: 8px; border: none; background: transparent; color: #94a3b8; cursor: pointer; font-size: .9rem; font-weight: 500; text-align: left; }
-  .nav button:hover { background: #1e293b; color: #f8fafc; }
-  .nav button.active { background: #2563eb; color: #fff; }
-  .pill { font-size: .75rem; padding: .1rem .45rem; border-radius: 999px; background: rgba(255,255,255,.12); }
-  .sidebar-foot { border-top: 1px solid #1e293b; padding-top: 1rem; display: flex; justify-content: space-between; align-items: center; font-size: .8rem; }
-  .mem-mini { color: #64748b; }
-  .logout { color: #93c5fd; text-decoration: none; }
-  .content { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-  .topbar { height: 60px; border-bottom: 1px solid #1e293b; padding: 0 1.75rem; display: flex; align-items: center; justify-content: space-between; background: #0b1120; }
-  .topbar h1 { font-size: 1.1rem; font-weight: 600; margin: 0; color: #fff; }
-  .toast { padding: .4rem .85rem; border-radius: 6px; background: #1e3a8a; color: #bfdbfe; font-size: .85rem; border: 1px solid #2563eb; }
-  .main { padding: 1.5rem 1.75rem; }
-  .card { background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 1.25rem; overflow-x: auto; }
-  .toolbar { margin-bottom: 1rem; }
-  .form-grid { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: 1.25rem; align-items: center; }
-  .inp { flex: 1; min-width: 160px; padding: .5rem .75rem; border-radius: 6px; border: 1px solid #334155; background: #090d16; color: #f8fafc; font-size: .9rem; }
-  .inp.sm { flex: 0 0 110px; min-width: 90px; }
-  .inp.search { width: 100%; box-sizing: border-box; }
-  .inp.warn { border-color: #f59e0b; }
-  .chk { display: flex; align-items: center; gap: .35rem; font-size: .85rem; color: #cbd5e1; padding: 0 .35rem; }
-  .btn { padding: .5rem .95rem; border-radius: 6px; border: none; cursor: pointer; font-weight: 600; font-size: .85rem; }
-  .btn.primary { background: #2563eb; color: #fff; }
-  .btn.success { background: #059669; color: #fff; }
-  .btn.danger { background: #dc2626; color: #fff; padding: .35rem .7rem; }
-  .btn.ghost { background: #1e293b; color: #cbd5e1; padding: .35rem .7rem; margin-right: .35rem; }
-  table { width: 100%; border-collapse: collapse; }
-  th { padding: .6rem .75rem; text-align: left; font-size: .75rem; text-transform: uppercase; color: #64748b; border-bottom: 1px solid #1e293b; }
-  td { padding: .7rem .75rem; border-bottom: 1px solid #1e293b; font-size: .9rem; }
-  .row-click { cursor: pointer; }
-  .row-click:hover { background: #1e293b44; }
-  .right { text-align: right; }
-  .bold { font-weight: 500; color: #f8fafc; }
-  .mono { font-family: ui-monospace, monospace; font-size: .85rem; }
-  .muted { color: #64748b; font-size: .8rem; margin-left: .3rem; }
-  .badge { font-size: .7rem; padding: .15rem .4rem; border-radius: 4px; background: #1e293b; color: #94a3b8; margin-left: .35rem; }
-  .badge.wg { background: #064e3b; color: #6ee7b7; }
-  .status { font-weight: 600; font-size: .85rem; }
-  .status.ok { color: #4ade80; }
-  .status.err { color: #f87171; }
-  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1rem; }
-  .stat-card { background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 1.15rem; }
-  .stat-lbl { font-size: .8rem; color: #64748b; text-transform: uppercase; }
-  .stat-val { font-size: 1.25rem; font-weight: 700; color: #fff; margin: .35rem 0 .2rem; }
-  .stat-sub { font-size: .8rem; color: #94a3b8; }
-  .install-box { background: #090d16; border: 1px solid #1e293b; border-radius: 8px; padding: .75rem; margin-bottom: 1rem; }
-  .install-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; font-size: .85rem; color: #cbd5e1; margin-bottom: .5rem; }
-  .cmd { margin: 0; white-space: pre-wrap; word-break: break-all; color: #86efac; font-family: ui-monospace, monospace; font-size: .8rem; }
-</style>
+

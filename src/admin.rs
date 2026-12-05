@@ -1,5 +1,6 @@
 use crate::config::{CertEntry, OAuthConfig, RouteEntry, UpstreamConfig, UpstreamStatus};
-use crate::nodes::{NodeMeta, NodeRegistry};
+use crate::nodes::{NodeMeta, NodeRegistry, NodeView};
+use crate::obs::search_connections;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
@@ -36,6 +37,20 @@ pub async fn send_response(
 }
 
 const MAX_ADMIN_BODY: usize = 1024 * 1024;
+
+fn install_command(admin_host: &str, token: &str, node: &NodeView) -> String {
+    if node.host.is_empty() {
+        format!(
+            "NODE_CONFIG_URL=https://{}/node-api/config NODE_CONFIG_TOKEN={} NODE_LISTEN={}:{} bash install-node.sh",
+            admin_host, token, node.wg_ip, node.port
+        )
+    } else {
+        format!(
+            "NODE_CONFIG_URL=https://{}/node-api/config NODE_CONFIG_TOKEN={} NODE_HOST={} NODE_LISTEN={}:{} bash install-node.sh",
+            admin_host, token, node.host, node.wg_ip, node.port
+        )
+    }
+}
 
 async fn read_admin_body(session: &mut Session) -> Result<Option<Vec<u8>>> {
     let mut body = Vec::new();
@@ -418,17 +433,73 @@ pub async fn handle_admin(
                 let _ = std::fs::write(routes_path, json);
             }
         }
-        let install = if host.is_empty() {
-            format!(
-                "NODE_CONFIG_URL=https://{}/node-api/config NODE_CONFIG_TOKEN={} NODE_LISTEN={}:{} bash install-node.sh",
-                oauth.admin_host, token, wg_ip, port
-            )
-        } else {
-            format!(
-                "NODE_CONFIG_URL=https://{}/node-api/config NODE_CONFIG_TOKEN={} NODE_HOST={} NODE_LISTEN={}:{} bash install-node.sh",
-                oauth.admin_host, token, host, wg_ip, port
-            )
+        let install = install_command(&oauth.admin_host, &token, &view);
+        let resp = serde_json::json!({ "node": view, "token": token, "install": install });
+        return send_response(session, 200, "application/json", resp.to_string(), &[]).await;
+    }
+
+    if path == "/api/nodes/update" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
         };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        let Some(id) = val["id"].as_str() else {
+            return send_response(session, 400, "text/plain", "id is required", &[]).await;
+        };
+        let Some(old) = nodes.get(id) else {
+            return send_response(session, 404, "text/plain", "node not found", &[]).await;
+        };
+        let name = val["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&old.name);
+        let host = val["host"].as_str().unwrap_or(&old.host).trim();
+        let wg_ip = val["wg_ip"].as_str().unwrap_or(&old.wg_ip).trim();
+        let port = val["port"].as_u64().unwrap_or(old.port as u64) as u16;
+        if wg_ip.is_empty() {
+            return send_response(session, 400, "text/plain", "wg_ip is required", &[]).await;
+        }
+        let Some(view) = nodes.update(id, name, host, wg_ip, port) else {
+            return send_response(session, 404, "text/plain", "node not found", &[]).await;
+        };
+        if old.host != host || old.wg_ip != wg_ip || old.port != port {
+            let _lock = write_lock.lock().await;
+            let mut next = (**routes.load()).clone();
+            if !old.host.is_empty() {
+                next.remove(&old.host);
+            }
+            if !host.is_empty() {
+                let mut cfg = UpstreamConfig::plain(&format!("{}:{}", wg_ip, port));
+                cfg.wireguard = wg_ip.starts_with("10.8.");
+                cfg.protocol = "h1".to_string();
+                next.insert(host.to_string(), cfg);
+            }
+            routes.store(Arc::new(next));
+            if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
+                let _ = std::fs::write(routes_path, json);
+            }
+        }
+        let resp = serde_json::json!({ "node": view });
+        return send_response(session, 200, "application/json", resp.to_string(), &[]).await;
+    }
+
+    if path == "/api/nodes/token" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        let Some(id) = val["id"].as_str() else {
+            return send_response(session, 400, "text/plain", "id is required", &[]).await;
+        };
+        let Some((view, token)) = nodes.rotate_token(id) else {
+            return send_response(session, 404, "text/plain", "node not found", &[]).await;
+        };
+        let install = install_command(&oauth.admin_host, &token, &view);
         let resp = serde_json::json!({ "node": view, "token": token, "install": install });
         return send_response(session, 200, "application/json", resp.to_string(), &[]).await;
     }
@@ -564,6 +635,24 @@ pub async fn handle_admin(
             "upstreams": upstreams_snapshot
         });
         return send_response(session, 200, "application/json", payload.to_string(), &[]).await;
+    }
+
+    if path == "/api/connections" && method == "GET" {
+        let q = query
+            .split('&')
+            .find_map(|part| part.strip_prefix("q="))
+            .and_then(|v| urlencoding::decode(v).ok())
+            .unwrap_or_default()
+            .to_string();
+        let results = search_connections(&q, 200);
+        return send_response(
+            session,
+            200,
+            "application/json",
+            serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string()),
+            &[],
+        )
+        .await;
     }
 
     if path == "/api/routes/optimize" && method == "POST" {

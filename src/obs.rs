@@ -155,6 +155,59 @@ pub fn unix_secs() -> u64 {
         .as_secs()
 }
 
+/// Search the private JSONL logs by connection id, host, or URI. This is
+/// intentionally a local admin operation; results are not exposed publicly.
+pub fn search_connections(query: &str, limit: usize) -> Vec<serde_json::Value> {
+    let dir = std::env::var("CONNECTION_LOG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/var/log/pingora-proxy"));
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if name.starts_with("connections-") && name.ends_with(".log") {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort();
+    files.reverse();
+    let mut out = Vec::new();
+    for file in files {
+        let Ok(data) = fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in data.lines().rev() {
+            if out.len() >= limit {
+                return out;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let id = value.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let host = value.get("host").and_then(|v| v.as_str()).unwrap_or("");
+            let uri = value.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            if id.to_ascii_lowercase().contains(&needle)
+                || host.to_ascii_lowercase().contains(&needle)
+                || uri.to_ascii_lowercase().contains(&needle)
+            {
+                out.push(value);
+            }
+        }
+    }
+    out
+}
+
 /// UTC calendar date without pulling in a date/time crate.
 fn utc_day(secs: u64) -> String {
     let days = (secs / 86400) as i64;

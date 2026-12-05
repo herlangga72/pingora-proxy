@@ -53,6 +53,7 @@ pub struct NodeView {
     pub hostname: String,
     pub version: String,
     pub routes_count: usize,
+    pub routes: FxHashMap<String, UpstreamConfig>,
     pub created_unix: u64,
 }
 
@@ -118,26 +119,7 @@ impl NodeRegistry {
             .values()
             .map(|node| {
                 let rt = inner.runtime.get(&node.id).cloned().unwrap_or_default();
-                NodeView {
-                    id: node.id.clone(),
-                    name: node.name.clone(),
-                    host: node.host.clone(),
-                    wg_ip: if rt.wg_ip.is_empty() {
-                        node.wg_ip.clone()
-                    } else {
-                        rt.wg_ip.clone()
-                    },
-                    port: if rt.port == 0 { node.port } else { rt.port },
-                    enabled: node.enabled,
-                    online: node.enabled
-                        && rt.last_seen_unix > 0
-                        && now.saturating_sub(rt.last_seen_unix) <= ONLINE_WINDOW_SECS,
-                    last_seen_unix: rt.last_seen_unix,
-                    hostname: rt.hostname,
-                    version: rt.version,
-                    routes_count: node.routes.len(),
-                    created_unix: node.created_unix,
-                }
+                Self::view(node, Some(&rt), now)
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -189,20 +171,68 @@ impl NodeRegistry {
         inner.nodes.insert(id.clone(), record.clone());
         inner.runtime.insert(id.clone(), Runtime::default());
         self.save_locked(&inner);
-        let view = NodeView {
-            id: record.id,
-            name: record.name,
-            host: record.host,
-            wg_ip: record.wg_ip,
-            port: record.port,
-            enabled: record.enabled,
-            online: false,
-            last_seen_unix: 0,
-            hostname: String::new(),
-            version: String::new(),
-            routes_count: record.routes.len(),
-            created_unix: record.created_unix,
-        };
+        let view = Self::view(&record, None, now_unix());
+        Some((view, token))
+    }
+
+    fn view(node: &NodeRecord, rt: Option<&Runtime>, now: u64) -> NodeView {
+        let rt = rt.cloned().unwrap_or_default();
+        NodeView {
+            id: node.id.clone(),
+            name: node.name.clone(),
+            host: node.host.clone(),
+            wg_ip: if rt.wg_ip.is_empty() {
+                node.wg_ip.clone()
+            } else {
+                rt.wg_ip.clone()
+            },
+            port: if rt.port == 0 { node.port } else { rt.port },
+            enabled: node.enabled,
+            online: node.enabled
+                && rt.last_seen_unix > 0
+                && now.saturating_sub(rt.last_seen_unix) <= ONLINE_WINDOW_SECS,
+            last_seen_unix: rt.last_seen_unix,
+            hostname: rt.hostname,
+            version: rt.version,
+            routes_count: node.routes.len(),
+            routes: node.routes.clone(),
+            created_unix: node.created_unix,
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<NodeRecord> {
+        self.inner.lock().ok()?.nodes.get(id).cloned()
+    }
+
+    pub fn update(
+        &self,
+        id: &str,
+        name: &str,
+        host: &str,
+        wg_ip: &str,
+        port: u16,
+    ) -> Option<NodeView> {
+        let mut inner = self.inner.lock().ok()?;
+        let runtime = inner.runtime.get(id).cloned();
+        let node = inner.nodes.get_mut(id)?;
+        node.name = name.to_string();
+        node.host = host.to_string();
+        node.wg_ip = wg_ip.to_string();
+        node.port = port;
+        let view = Self::view(node, runtime.as_ref(), now_unix());
+        self.save_locked(&inner);
+        Some(view)
+    }
+
+    pub fn rotate_token(&self, id: &str) -> Option<(NodeView, String)> {
+        let token = random_hex(32);
+        let token_hash = hash_token(&token);
+        let mut inner = self.inner.lock().ok()?;
+        let runtime = inner.runtime.get(id).cloned();
+        let node = inner.nodes.get_mut(id)?;
+        node.token_hash = token_hash;
+        let view = Self::view(node, runtime.as_ref(), now_unix());
+        self.save_locked(&inner);
         Some((view, token))
     }
 

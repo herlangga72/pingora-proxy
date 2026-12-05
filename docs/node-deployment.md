@@ -214,6 +214,18 @@ A node route file maps public hostnames to local services (or static roots):
 Change a node's routes once in the control plane; the node applies them within
 30 seconds.
 
+### Routes UI
+
+The **Routes** tab opens a full editor when a row is clicked or **New Route** is
+pressed. It covers every `UpstreamConfig` field: primary address, backends, load
+balancing mode, TLS/SNI, protocol, timeouts, keepalive, WireGuard, path prefix
+and stripping, request/response headers, body limit, redirects, gzip, IP
+allow/block lists, rate limit, and static root.
+
+Saves send the complete route object, so editing one field no longer resets
+advanced settings. Renaming a host moves the route by creating the new host and
+deleting the old one.
+
 ### Nodes UI
 
 The admin UI has a **Nodes** tab:
@@ -224,6 +236,8 @@ The admin UI has a **Nodes** tab:
   per-node token.
 - The table shows online/offline, hostname/version, WireGuard endpoint, route
   count, and last-seen time.
+- **Manage** opens the node identity, its local route JSON, and token rotation.
+  The local route table is what that node pulls and serves behind the edge.
 - **Disable** stops config pulls and marks the node offline; **Delete** removes
   the record and its public host route.
 
@@ -233,6 +247,9 @@ and a WG config in the UI, have the control plane add the peer and allocate an
 IP/PSK, then return a fully self-configuring install command. The node bundle
 already accepts `NODE_CONFIG_URL`, `NODE_CONFIG_TOKEN`, `NODE_HOST`,
 `NODE_LISTEN`, `NODE_WG_IP`, and `NODE_PORT`.
+
+The **System** tab includes a private connection lookup: enter an opaque
+connection id, host, or URI and it searches the daily logs on the control plane.
 
 The node environment is:
 
