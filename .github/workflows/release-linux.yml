@@ -125,34 +125,28 @@ jobs:
         if: matrix.cross
         run: cargo install cross --locked
 
-      - name: Set up sccache
-        if: ${{ !matrix.cross }}
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry and tools
+      - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}
           workspaces: ". -> target"
-          # Native jobs use sccache for compiled objects, so only the registry
-          # and cargo tools need to be restored. Cross jobs still cache target.
-          cache-targets: ${{ matrix.cross }}
 
-      - name: Configure sccache
-        if: ${{ !matrix.cross }}
+      - name: Download Rust crates
         run: |
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
-          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cargo fetch --locked --target "${{ matrix.target }}" --features vendored-openssl
+          else
+            cargo fetch --locked --target "${{ matrix.target }}"
+          fi
 
       - name: Build
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
           if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --release --locked --target "${{ matrix.target }}" --features vendored-openssl
+            cross build --release --locked --offline --target "${{ matrix.target }}" --features vendored-openssl
           else
-            cargo build --release --locked --target "${{ matrix.target }}"
+            cargo build --release --locked --offline --target "${{ matrix.target }}"
           fi
 
       - name: Package
