@@ -4,6 +4,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 mod admin;
 mod cli;
 mod config;
+mod nginx_import;
 mod proxy;
 mod tasks;
 
@@ -20,6 +21,11 @@ fn main() {
         }
     }
 
+    // Pingora logs through the `log` crate; without a logger initialized all
+    // startup/shutdown diagnostics are silently dropped.
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .try_init();
+
     tasks::spawn_clickhouse_stream_proxy();
     tasks::spawn_cert_renewal_watcher();
 
@@ -28,9 +34,26 @@ fn main() {
         .unwrap_or_else(|_| PathBuf::from("/etc/pingora-proxy/routes.json"));
 
     let mut my_server = Server::new(None).unwrap();
+    // Pingora's default grace period is 300s, which makes systemd restarts
+    // look hung even when there are no active connections. 30s still lets a
+    // normal in-flight transfer drain while keeping restarts responsive.
+    let grace_period_seconds = std::env::var("GRACE_PERIOD_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30);
+    if let Some(conf) = std::sync::Arc::get_mut(&mut my_server.configuration) {
+        conf.grace_period_seconds = Some(grace_period_seconds);
+        conf.graceful_shutdown_timeout_seconds = Some(5);
+    } else {
+        log::warn!("could not adjust graceful shutdown timeout; using Pingora defaults");
+    }
+
     my_server.bootstrap();
 
-    let mut svc = http_proxy_service(&my_server.configuration, proxy::BastionProxy::new(routes_path));
+    let mut svc = http_proxy_service(
+        &my_server.configuration,
+        proxy::BastionProxy::new(routes_path),
+    );
     svc.add_tcp("0.0.0.0:80");
 
     let cert_path = std::env::var("TLS_CERT")

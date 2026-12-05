@@ -3,6 +3,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -97,9 +99,47 @@ pub fn load_or_default_users(path: &PathBuf, env_allowed: &FxHashSet<String>) ->
     set
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadBalanceMode {
+    #[default]
+    RoundRobin,
+    LeastConn,
+    IpHash,
+    Random,
+}
+
+/// Per-route load-balancer state. Shared across config clones so counters
+/// survive an ArcSwap reload of the routes map.
+#[derive(Default)]
+pub(crate) struct LbState {
+    pub(crate) rr: AtomicUsize,
+    pub(crate) active: Vec<AtomicUsize>,
+    pub(crate) rng: AtomicU64,
+}
+
+impl LbState {
+    fn with_len(n: usize) -> Self {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            | 1;
+        Self {
+            rr: AtomicUsize::new(0),
+            active: (0..n).map(|_| AtomicUsize::new(0)).collect(),
+            rng: AtomicU64::new(seed),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct UpstreamConfig {
     pub addr: String,
+    #[serde(default)]
+    pub backends: Vec<String>,
+    #[serde(default)]
+    pub lb_mode: LoadBalanceMode,
     #[serde(default)]
     pub tls: bool,
     #[serde(default)]
@@ -118,6 +158,32 @@ pub struct UpstreamConfig {
     pub wireguard: bool,
     #[serde(default = "default_protocol")]
     pub protocol: String,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub strip_prefix: bool,
+    #[serde(default)]
+    pub request_headers: FxHashMap<String, String>,
+    #[serde(default)]
+    pub response_headers: FxHashMap<String, String>,
+    #[serde(default)]
+    pub max_body_size_mb: Option<u64>,
+    #[serde(default)]
+    pub redirect_url: Option<String>,
+    #[serde(default)]
+    pub redirect_code: Option<u16>,
+    #[serde(default)]
+    pub gzip: bool,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+    #[serde(default)]
+    pub blocked_ips: Vec<String>,
+    #[serde(default)]
+    pub rate_limit_rps: Option<u32>,
+    #[serde(default)]
+    pub static_root: Option<String>,
+    #[serde(skip)]
+    pub(crate) lb_state: Arc<LbState>,
 }
 
 fn default_protocol() -> String {
@@ -142,6 +208,8 @@ impl UpstreamConfig {
         let is_wg = addr.starts_with("10.8.");
         Self {
             addr: addr.to_string(),
+            backends: Vec::new(),
+            lb_mode: LoadBalanceMode::default(),
             tls: false,
             sni: String::new(),
             connect_timeout_ms: default_connect_timeout_ms(),
@@ -151,6 +219,28 @@ impl UpstreamConfig {
             tcp_keepalive: true,
             wireguard: is_wg,
             protocol: default_protocol(),
+            path_prefix: None,
+            strip_prefix: false,
+            request_headers: FxHashMap::default(),
+            response_headers: FxHashMap::default(),
+            max_body_size_mb: None,
+            redirect_url: None,
+            redirect_code: None,
+            gzip: false,
+            allowed_ips: Vec::new(),
+            blocked_ips: Vec::new(),
+            rate_limit_rps: None,
+            static_root: None,
+            lb_state: Arc::new(LbState::with_len(0)),
+        }
+    }
+
+    /// Resize/initialize the per-route LB state after a config load or edit.
+    /// Existing state is kept when the backend count is unchanged so counters
+    /// are not reset on every admin save.
+    pub(crate) fn ensure_lb_state(&mut self) {
+        if self.lb_state.active.len() != self.backends.len() {
+            self.lb_state = Arc::new(LbState::with_len(self.backends.len()));
         }
     }
 }
@@ -177,7 +267,10 @@ pub struct RouteEntry {
 
 pub fn load_or_default_routes(path: &PathBuf) -> FxHashMap<String, UpstreamConfig> {
     if let Ok(data) = std::fs::read_to_string(path) {
-        if let Ok(map) = serde_json::from_str::<FxHashMap<String, UpstreamConfig>>(&data) {
+        if let Ok(mut map) = serde_json::from_str::<FxHashMap<String, UpstreamConfig>>(&data) {
+            for cfg in map.values_mut() {
+                cfg.ensure_lb_state();
+            }
             return map;
         }
     }
@@ -204,7 +297,9 @@ pub fn load_or_default_routes(path: &PathBuf) -> FxHashMap<String, UpstreamConfi
         ("example.com", "127.0.0.1:5100"),
     ];
     for (k, v) in defaults {
-        routes.insert(k.to_string(), UpstreamConfig::plain(v));
+        let mut cfg = UpstreamConfig::plain(v);
+        cfg.ensure_lb_state();
+        routes.insert(k.to_string(), cfg);
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);

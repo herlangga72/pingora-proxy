@@ -34,6 +34,19 @@ pub async fn send_response(
     Ok(true)
 }
 
+const MAX_ADMIN_BODY: usize = 1024 * 1024;
+
+async fn read_admin_body(session: &mut Session) -> Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = session.read_request_body().await? {
+        if body.len().saturating_add(chunk.len()) > MAX_ADMIN_BODY {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
 fn get_session_email(
     oauth: &OAuthConfig,
     users: &Arc<ArcSwap<FxHashSet<String>>>,
@@ -108,11 +121,21 @@ pub async fn handle_admin(
             .headers
             .get("cookie")
             .and_then(|v| v.to_str().ok())
-            .and_then(|c| c.split(';').find_map(|p| p.trim().strip_prefix("pingora_state=")))
+            .and_then(|c| {
+                c.split(';')
+                    .find_map(|p| p.trim().strip_prefix("pingora_state="))
+            })
             .unwrap_or("");
 
         if code.is_empty() || state.is_empty() || state != state_cookie {
-            return send_response(session, 400, "text/plain", "Invalid OAuth state or code", &[]).await;
+            return send_response(
+                session,
+                400,
+                "text/plain",
+                "Invalid OAuth state or code",
+                &[],
+            )
+            .await;
         }
 
         let redirect_uri = format!("https://{}/auth/callback", oauth.admin_host);
@@ -131,13 +154,27 @@ pub async fn handle_admin(
         let token_json: serde_json::Value = match token_res {
             Ok(r) => r.json().await.unwrap_or_default(),
             Err(_) => {
-                return send_response(session, 502, "text/plain", "Failed to contact Google OAuth", &[]).await;
+                return send_response(
+                    session,
+                    502,
+                    "text/plain",
+                    "Failed to contact Google OAuth",
+                    &[],
+                )
+                .await;
             }
         };
 
         let access_token = token_json["access_token"].as_str().unwrap_or("");
         if access_token.is_empty() {
-            return send_response(session, 401, "text/plain", "OAuth token exchange failed", &[]).await;
+            return send_response(
+                session,
+                401,
+                "text/plain",
+                "OAuth token exchange failed",
+                &[],
+            )
+            .await;
         }
 
         let user_res = http_client
@@ -149,13 +186,27 @@ pub async fn handle_admin(
         let user_json: serde_json::Value = match user_res {
             Ok(r) => r.json().await.unwrap_or_default(),
             Err(_) => {
-                return send_response(session, 502, "text/plain", "Failed to fetch Google userinfo", &[]).await;
+                return send_response(
+                    session,
+                    502,
+                    "text/plain",
+                    "Failed to fetch Google userinfo",
+                    &[],
+                )
+                .await;
             }
         };
 
         let email = user_json["email"].as_str().unwrap_or("").to_lowercase();
         if !users.load().contains(&email) {
-            return send_response(session, 403, "text/plain", format!("Access denied for {}", email), &[]).await;
+            return send_response(
+                session,
+                403,
+                "text/plain",
+                format!("Access denied for {}", email),
+                &[],
+            )
+            .await;
         }
 
         let signed = oauth.sign_session(&email);
@@ -190,23 +241,41 @@ pub async fn handle_admin(
     // Origin check for mutating API requests
     if path.starts_with("/api/") && (method == "POST" || method == "DELETE") {
         let expected_origin = format!("https://{}", oauth.admin_host);
-        if let Some(origin) = session.req_header().headers.get("origin").and_then(|v| v.to_str().ok()) {
+        if let Some(origin) = session
+            .req_header()
+            .headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+        {
             if origin != expected_origin {
-                return send_response(session, 403, "text/plain", "Cross-origin request blocked", &[]).await;
+                return send_response(
+                    session,
+                    403,
+                    "text/plain",
+                    "Cross-origin request blocked",
+                    &[],
+                )
+                .await;
             }
         }
     }
 
     if path == "/api/users" && method == "GET" {
         let list: Vec<String> = users.load().iter().cloned().collect();
-        return send_response(session, 200, "application/json", serde_json::to_string(&list).unwrap_or_default(), &[]).await;
+        return send_response(
+            session,
+            200,
+            "application/json",
+            serde_json::to_string(&list).unwrap_or_default(),
+            &[],
+        )
+        .await;
     }
 
     if path == "/api/users" && method == "POST" {
-        let mut body_buf = Vec::new();
-        while let Some(chunk) = session.read_request_body().await? {
-            body_buf.extend_from_slice(&chunk);
-        }
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
             let email = val["email"].as_str().unwrap_or("").trim().to_lowercase();
             if email.contains('@') {
@@ -217,21 +286,22 @@ pub async fn handle_admin(
                     let _ = std::fs::write("/etc/pingora-proxy/users.json", json);
                 }
                 users.store(Arc::new(next));
-                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
+                    .await;
             }
         }
         return send_response(session, 400, "text/plain", "Invalid email", &[]).await;
     }
 
     if path == "/api/users" && method == "DELETE" {
-        let mut body_buf = Vec::new();
-        while let Some(chunk) = session.read_request_body().await? {
-            body_buf.extend_from_slice(&chunk);
-        }
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
             let email = val["email"].as_str().unwrap_or("").trim().to_lowercase();
             if email == user_email.to_lowercase() {
-                return send_response(session, 400, "text/plain", "Cannot remove yourself", &[]).await;
+                return send_response(session, 400, "text/plain", "Cannot remove yourself", &[])
+                    .await;
             }
             let _lock = write_lock.lock().await;
             let mut next = (**users.load()).clone();
@@ -252,12 +322,12 @@ pub async fn handle_admin(
     }
 
     if path == "/api/routes" && method == "POST" {
-        let mut body_buf = Vec::new();
-        while let Some(chunk) = session.read_request_body().await? {
-            body_buf.extend_from_slice(&chunk);
-        }
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
         if let Ok(mut entry) = serde_json::from_slice::<RouteEntry>(&body_buf) {
             entry.upstream.addr = entry.upstream.addr.trim().to_string();
+            entry.upstream.ensure_lb_state();
             {
                 let _lock = write_lock.lock().await;
                 let mut next = (**routes.load()).clone();
@@ -273,10 +343,9 @@ pub async fn handle_admin(
     }
 
     if path == "/api/routes" && method == "DELETE" {
-        let mut body_buf = Vec::new();
-        while let Some(chunk) = session.read_request_body().await? {
-            body_buf.extend_from_slice(&chunk);
-        }
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
             if let Some(host) = val["host"].as_str() {
                 {
@@ -288,7 +357,8 @@ pub async fn handle_admin(
                 if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
                     let _ = std::fs::write(routes_path, json);
                 }
-                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
+                    .await;
             }
         }
         return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
@@ -322,10 +392,9 @@ pub async fn handle_admin(
     }
 
     if path == "/api/routes/optimize" && method == "POST" {
-        let mut body_buf = Vec::new();
-        while let Some(chunk) = session.read_request_body().await? {
-            body_buf.extend_from_slice(&chunk);
-        }
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
             if let Some(host) = val["host"].as_str() {
                 let _lock = write_lock.lock().await;
@@ -333,7 +402,8 @@ pub async fn handle_admin(
                 if let Some(entry) = next.get_mut(host) {
                     entry.protocol = "auto".to_string();
                     routes.store(Arc::new(next));
-                    return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+                    return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
+                        .await;
                 }
             }
         }
@@ -341,17 +411,17 @@ pub async fn handle_admin(
     }
 
     if path == "/api/certs/issue" && method == "POST" {
-        let mut body_buf = Vec::new();
-        while let Some(chunk) = session.read_request_body().await? {
-            body_buf.extend_from_slice(&chunk);
-        }
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
             let domain = val["domain"].as_str().unwrap_or("").trim();
             let email = val["email"].as_str().unwrap_or("").trim();
             let dns_provider = val["dns_provider"].as_str().unwrap_or("").trim();
             let dns_token = val["dns_token"].as_str().unwrap_or("").trim();
             if domain.is_empty() || !email.contains('@') {
-                return send_response(session, 400, "text/plain", "Invalid domain or email", &[]).await;
+                return send_response(session, 400, "text/plain", "Invalid domain or email", &[])
+                    .await;
             }
             let domain_owned = domain.to_string();
             let email_owned = email.to_string();
@@ -370,7 +440,10 @@ pub async fn handle_admin(
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(creds_path, std::fs::Permissions::from_mode(0o600));
+                        let _ = std::fs::set_permissions(
+                            creds_path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
                     }
                     let plugin_flag = format!("--dns-{}", provider_owned);
                     let creds_flag = format!("--dns-{}-credentials", provider_owned);
@@ -431,7 +504,8 @@ pub async fn handle_admin(
                 if let Ok(json) = serde_json::to_string_pretty(&certs) {
                     let _ = std::fs::write("/etc/pingora-proxy/certs.json", json);
                 }
-                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
+                    .await;
             }
             return send_response(session, 500, "text/plain", "certbot failed", &[]).await;
         }
@@ -445,15 +519,15 @@ pub async fn handle_admin(
     }
 
     if path == "/api/certs" && method == "POST" {
-        let mut body_buf = Vec::new();
-        while let Some(chunk) = session.read_request_body().await? {
-            body_buf.extend_from_slice(&chunk);
-        }
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
         if let Ok(entry) = serde_json::from_slice::<CertEntry>(&body_buf) {
-            let mut certs: Vec<CertEntry> = std::fs::read_to_string("/etc/pingora-proxy/certs.json")
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
+            let mut certs: Vec<CertEntry> =
+                std::fs::read_to_string("/etc/pingora-proxy/certs.json")
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
             certs.retain(|c| c.pattern != entry.pattern);
             certs.push(entry);
             if let Ok(json) = serde_json::to_string_pretty(&certs) {
@@ -465,10 +539,9 @@ pub async fn handle_admin(
     }
 
     if path == "/api/certs" && method == "DELETE" {
-        let mut body_buf = Vec::new();
-        while let Some(chunk) = session.read_request_body().await? {
-            body_buf.extend_from_slice(&chunk);
-        }
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
             if let Some(pattern) = val["pattern"].as_str() {
                 let mut certs: Vec<CertEntry> =
@@ -480,7 +553,8 @@ pub async fn handle_admin(
                 if let Ok(json) = serde_json::to_string_pretty(&certs) {
                     let _ = std::fs::write("/etc/pingora-proxy/certs.json", json);
                 }
-                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
+                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
+                    .await;
             }
         }
         return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
@@ -488,7 +562,11 @@ pub async fn handle_admin(
 
     let _ = user_email;
     let asset_path = path.trim_start_matches('/');
-    let lookup = if asset_path.is_empty() { "index.html" } else { asset_path };
+    let lookup = if asset_path.is_empty() {
+        "index.html"
+    } else {
+        asset_path
+    };
     let file = Assets::get(lookup).or_else(|| Assets::get("index.html"));
     match file {
         Some(content) => {

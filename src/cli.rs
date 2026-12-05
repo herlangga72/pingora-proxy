@@ -66,12 +66,20 @@ pub fn run_tui_setup() {
 
     let client_id: String = Input::with_theme(&theme)
         .with_prompt("Google OAuth Client ID")
-        .default(existing.get("GOOGLE_CLIENT_ID").cloned().unwrap_or_default())
+        .default(
+            existing
+                .get("GOOGLE_CLIENT_ID")
+                .cloned()
+                .unwrap_or_default(),
+        )
         .allow_empty(true)
         .interact_text()
         .unwrap();
 
-    let existing_secret = existing.get("GOOGLE_CLIENT_SECRET").cloned().unwrap_or_default();
+    let existing_secret = existing
+        .get("GOOGLE_CLIENT_SECRET")
+        .cloned()
+        .unwrap_or_default();
     let client_secret: String = if existing_secret.is_empty() {
         Password::with_theme(&theme)
             .with_prompt("Google OAuth Client Secret")
@@ -110,7 +118,9 @@ pub fn run_tui_setup() {
         .unwrap();
 
     if session_secret.trim().is_empty() {
-        let out = Command::new("openssl").args(["rand", "-hex", "32"]).output();
+        let out = Command::new("openssl")
+            .args(["rand", "-hex", "32"])
+            .output();
         session_secret = match out {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
             _ => "change-me-to-a-random-32-byte-secret!".to_string(),
@@ -121,7 +131,8 @@ pub fn run_tui_setup() {
     println!("\nValidating configuration...");
     let mut warnings = Vec::new();
     if admin_host.trim().is_empty() || !admin_host.contains('.') {
-        warnings.push("ADMIN_HOST looks invalid (expected a domain like proxy-admin.example.com)");
+        warnings
+            .push("ADMIN_HOST looks invalid (expected a domain like proxy-admin.example.com)");
     }
     if client_id.trim().is_empty() || !client_id.ends_with(".apps.googleusercontent.com") {
         warnings.push("GOOGLE_CLIENT_ID is empty or does not end with .apps.googleusercontent.com");
@@ -156,7 +167,9 @@ pub fn run_tui_setup() {
         let mut certs: Vec<crate::config::CertEntry> = Vec::new();
         loop {
             let pattern: String = Input::with_theme(&theme)
-                .with_prompt("Cert domain pattern (e.g. app.example.com or *.example.com, blank to finish)")
+                .with_prompt(
+                    "Cert domain pattern (e.g. app.example.com or *.example.com, blank to finish)",
+                )
                 .allow_empty(true)
                 .interact_text()
                 .unwrap();
@@ -184,13 +197,19 @@ pub fn run_tui_setup() {
             fs::create_dir_all(ENV_DIR).ok();
             let json = serde_json::to_string_pretty(&certs).unwrap();
             fs::write("/etc/pingora-proxy/certs.json", json).expect("write certs.json");
-            println!("  [OK] Saved {} cert entries -> /etc/pingora-proxy/certs.json", certs.len());
+            println!(
+                "  [OK] Saved {} cert entries -> /etc/pingora-proxy/certs.json",
+                certs.len()
+            );
         }
     }
 
     if !Path::new(&cert_path).exists() {
         if Confirm::with_theme(&theme)
-            .with_prompt(format!("TLS cert ({}) not found. Obtain via certbot?", cert_path))
+            .with_prompt(format!(
+                "TLS cert ({}) not found. Obtain via certbot?",
+                cert_path
+            ))
             .default(true)
             .interact()
             .unwrap()
@@ -230,14 +249,20 @@ pub fn run_tui_setup() {
     }
 
     let oauth_reachable = Command::new("curl")
-        .args(["-sf", "--max-time", "5", "https://accounts.google.com/.well-known/openid-configuration"])
+        .args([
+            "-sf",
+            "--max-time",
+            "5",
+            "https://accounts.google.com/.well-known/openid-configuration",
+        ])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if oauth_reachable {
         println!("  [OK] Google OAuth endpoint reachable");
     } else {
-        warnings.push("Could not reach https://accounts.google.com/.well-known/openid-configuration");
+        warnings
+            .push("Could not reach https://accounts.google.com/.well-known/openid-configuration");
     }
 
     if warnings.is_empty() {
@@ -262,7 +287,10 @@ pub fn run_tui_setup() {
     if let Ok(exe) = std::env::current_exe() {
         if exe != Path::new(BIN_PATH) {
             if let Err(e) = fs::copy(&exe, BIN_PATH) {
-                eprintln!("Failed to copy binary to {}: {} (run with sudo)", BIN_PATH, e);
+                eprintln!(
+                    "Failed to copy binary to {}: {} (run with sudo)",
+                    BIN_PATH, e
+                );
                 std::process::exit(1);
             }
             let _ = fs::set_permissions(BIN_PATH, fs::Permissions::from_mode(0o755));
@@ -279,6 +307,72 @@ pub fn run_tui_setup() {
     fs::write(ENV_FILE, env_content).expect("write env file");
     let _ = fs::set_permissions(ENV_FILE, fs::Permissions::from_mode(0o600));
     println!("Saved config -> {}", ENV_FILE);
+
+    // 2b. Optionally import routes from existing Nginx configuration
+    let nginx_dump = crate::nginx_import::try_nginx_dump();
+    let nginx_files = if nginx_dump.is_none() {
+        crate::nginx_import::discover_nginx_files()
+    } else {
+        Vec::new()
+    };
+
+    if nginx_dump.is_some() || !nginx_files.is_empty() {
+        if nginx_dump.is_some() {
+            println!("\nDetected compiled Nginx configuration via `nginx -T`.");
+        } else {
+            println!("\nDetected {} Nginx config file(s).", nginx_files.len());
+        }
+        if Confirm::with_theme(&theme)
+            .with_prompt("Import routes from existing Nginx configuration?")
+            .default(true)
+            .interact()
+            .unwrap()
+        {
+            let imported = if let Some(ref dump) = nginx_dump {
+                crate::nginx_import::parse_nginx_dump(dump)
+            } else {
+                crate::nginx_import::parse_nginx_files(&nginx_files)
+            };
+            if imported.is_empty() {
+                println!("  No proxy_pass routes found in Nginx configs.");
+            } else {
+                let routes_path = Path::new(&routes_file);
+                let mut existing_routes: rustc_hash::FxHashMap<
+                    String,
+                    crate::config::UpstreamConfig,
+                > = fs::read_to_string(routes_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+
+                let mut added = 0usize;
+                for (host, cfg) in imported {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        existing_routes.entry(host)
+                    {
+                        println!("  + {} -> {} (tls={})", e.key(), cfg.addr, cfg.tls);
+                        e.insert(cfg);
+                        added += 1;
+                    }
+                }
+
+                if added > 0 {
+                    if let Some(parent) = routes_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let json =
+                        serde_json::to_string_pretty(&existing_routes).expect("serialize routes");
+                    fs::write(routes_path, json).expect("write routes file");
+                    println!("Imported {} route(s) -> {}", added, routes_file);
+                } else {
+                    println!(
+                        "  All discovered Nginx routes already exist in {}",
+                        routes_file
+                    );
+                }
+            }
+        }
+    }
 
     // 3. Write sysctl & apply
     fs::write(SYSCTL_PATH, SYSCTL_CONF).expect("write sysctl");
@@ -300,9 +394,15 @@ pub fn run_tui_setup() {
         .interact()
         .unwrap()
     {
-        let _ = Command::new("systemctl").args(["disable", "--now", "nginx"]).status();
-        let _ = Command::new("systemctl").args(["enable", "--now", "pingora-proxy"]).status();
-        let _ = Command::new("systemctl").args(["restart", "pingora-proxy"]).status();
+        let _ = Command::new("systemctl")
+            .args(["disable", "--now", "nginx"])
+            .status();
+        let _ = Command::new("systemctl")
+            .args(["enable", "--now", "pingora-proxy"])
+            .status();
+        let _ = Command::new("systemctl")
+            .args(["restart", "pingora-proxy"])
+            .status();
         println!("pingora-proxy is now active!");
     }
 }
