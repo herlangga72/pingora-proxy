@@ -1,8 +1,24 @@
 <script>
-  let { node, nodes = $bindable([]), nodeInstall = $bindable(''), toast = () => {}, onClose } = $props();
+  import RouteEditor from './RouteEditor.svelte';
+  import { blankRouteDraft, buildUpstream, draftFromRoute, validateDraft } from '../routes.js';
+
+  let { node, nodes = $bindable([]), nodeInstall = $bindable(''), toast = () => {}, onOpenTool, onClose } = $props();
 
   let draft = $state({ ...node });
+  let nodeRoutes = $state({ ...(node.routes || {}) });
   let routesJson = $state(JSON.stringify(node.routes || {}, null, 2));
+  let showRouteEditor = $state(false);
+  let editingRouteHost = $state('');
+  let routeDraft = $state(blankRouteDraft());
+
+  function applyRoutes(next) {
+    nodeRoutes = next;
+    routesJson = JSON.stringify(next, null, 2);
+    draft = { ...draft, routes: next };
+    nodes = nodes.map((n) =>
+      n.id === draft.id ? { ...n, routes: next, routes_count: Object.keys(next).length } : n
+    );
+  }
 
   async function saveDetails() {
     const res = await fetch('/api/nodes/update', {
@@ -16,11 +32,37 @@
     }
     const data = await res.json();
     nodes = nodes.map((n) => (n.id === data.node.id ? data.node : n));
-    draft = { ...draft, ...data.node };
+    draft = {
+      ...draft,
+      ...data.node,
+      online: draft.online,
+      tcp_ok: draft.tcp_ok,
+      tcp_checked_unix: draft.tcp_checked_unix,
+      last_seen_unix: draft.last_seen_unix,
+      wg_interface: draft.wg_interface,
+      wg_name: draft.wg_name,
+      wg_connected: draft.wg_connected,
+      wg_handshake_unix: draft.wg_handshake_unix,
+      wg_endpoint: draft.wg_endpoint
+    };
     toast(`Saved node ${data.node.name}`);
   }
 
-  async function saveRoutes() {
+  async function persistRoutes(next) {
+    const res = await fetch('/api/nodes/routes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: draft.id, routes: next })
+    });
+    if (!res.ok) {
+      toast(await res.text());
+      return false;
+    }
+    applyRoutes(next);
+    return true;
+  }
+
+  async function saveRoutesJson() {
     let parsed;
     try {
       parsed = JSON.parse(routesJson);
@@ -29,20 +71,49 @@
       toast(err.message);
       return;
     }
-    const res = await fetch('/api/nodes/routes', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: draft.id, routes: parsed })
-    });
-    if (!res.ok) {
-      toast(await res.text());
+    if (await persistRoutes(parsed)) toast('Node routes saved');
+  }
+
+  function addNodeRoute() {
+    editingRouteHost = '';
+    routeDraft = blankRouteDraft();
+    showRouteEditor = true;
+  }
+
+  function editNodeRoute(host, upstream) {
+    editingRouteHost = host;
+    routeDraft = draftFromRoute(host, upstream);
+    showRouteEditor = true;
+  }
+
+  async function saveNodeRoute({ draft: value, mode }) {
+    const validation = validateDraft(value, mode);
+    if (validation) {
+      toast(validation);
       return;
     }
-    nodes = nodes.map((n) =>
-      n.id === draft.id ? { ...n, routes: parsed, routes_count: Object.keys(parsed).length } : n
-    );
-    draft = { ...draft, routes: parsed };
-    toast('Node routes saved');
+    const host = value.host.trim();
+    let upstream;
+    try {
+      upstream = buildUpstream(value, mode);
+    } catch (err) {
+      toast(err.message);
+      return;
+    }
+    const next = { ...nodeRoutes };
+    if (editingRouteHost && editingRouteHost !== host) delete next[editingRouteHost];
+    next[host] = upstream;
+    if (await persistRoutes(next)) {
+      toast(`Saved node service ${host}`);
+      showRouteEditor = false;
+    }
+  }
+
+  async function deleteNodeRoute(host) {
+    if (!confirm(`Delete node service ${host}? The node applies this on its next sync.`)) return;
+    const next = { ...nodeRoutes };
+    delete next[host];
+    if (await persistRoutes(next)) toast(`Deleted node service ${host}`);
   }
 
   async function rotateToken() {
@@ -70,10 +141,18 @@
       toast('Copy failed; select the command manually');
     }
   }
+
+  function formatAgo(unixSec) {
+    if (!unixSec) return 'never';
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+    if (diff < 60) return `${diff}s ago`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    return `${Math.floor(diff / 3600)}h ago`;
+  }
 </script>
 
 <div class="modal-backdrop" onclick={onClose}>
-  <div class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
+  <div class="modal wide" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
     <div class="modal-head">
       <div>
         <div class="modal-title">Node {draft.name}</div>
@@ -82,6 +161,22 @@
       <button class="btn ghost" onclick={onClose}>Close</button>
     </div>
     <div class="modal-body">
+      <div class="callout">
+        <strong>{draft.online ? 'Node is online.' : 'Node is offline.'}</strong>
+        TCP {draft.tcp_checked_unix ? (draft.tcp_ok ? 'open' : 'closed') : 'not checked'} {formatAgo(draft.tcp_checked_unix)}.
+        WireGuard {draft.wg_interface || 'interface'} / {draft.wg_name || 'unnamed peer'}
+        {draft.wg_connected ? `handshake ${formatAgo(draft.wg_handshake_unix)}` : 'has no handshake'}.
+        Last config pull {formatAgo(draft.last_seen_unix)}.
+      </div>
+
+      <div class="check-row" style="margin:.75rem 0 1rem">
+        <button class="btn primary" onclick={() => onOpenTool?.('terminal', draft.id)}>Open Terminal</button>
+        <button class="btn ghost" onclick={() => onOpenTool?.('docker', draft.id)}>Open Docker</button>
+        {#if draft.host}
+          <a href={`https://${draft.host}`} target="_blank" rel="noreferrer" class="btn ghost">Open {draft.host}</a>
+        {/if}
+      </div>
+
       <div class="section-title">Identity and endpoint</div>
       <div class="grid2">
         <label class="field">Name<input bind:value={draft.name} class="inp" /><span class="help">Display name in the registry and logs. It does not change routing.</span></label>
@@ -100,14 +195,65 @@
         </div>
       {/if}
 
-      <div class="section-title">Node-local routes, JSON</div>
-      <div class="muted" style="margin-bottom:.4rem">This is the route table the node pulls. It maps hostnames to services on that node.</div>
-      <textarea bind:value={routesJson} rows="16" class="inp mono" spellcheck="false"></textarea>
-      <div class="help">Each key is a hostname served by this node. Use the same route fields as the edge editor, for example a local upstream or static directory. The node applies changes on its next 30-second sync.</div>
-      <div class="check-row" style="margin-top:.75rem">
-        <button class="btn primary" onclick={saveRoutes}>Save Node Routes</button>
-        <button class="btn ghost" onclick={() => (routesJson = JSON.stringify(draft.routes || {}, null, 2))}>Reset</button>
+      <div class="toolbar toolbar-row" style="margin-top:1.25rem">
+        <div>
+          <div class="section-title" style="margin:0">Services on this node</div>
+          <div class="help">Hostnames this node serves directly. The node pulls these routes every 30 seconds.</div>
+        </div>
+        <button class="btn primary" onclick={addNodeRoute}>Add Service</button>
       </div>
+
+      {#if Object.keys(nodeRoutes).length}
+        <table>
+          <thead>
+            <tr><th>Host / Purpose</th><th>Target</th><th class="right">Actions</th></tr>
+          </thead>
+          <tbody>
+            {#each Object.entries(nodeRoutes) as [host, upstream]}
+              <tr onclick={() => editNodeRoute(host, upstream)} class="row-click">
+                <td>
+                  <div class="bold">{host}</div>
+                  <div class="muted">{upstream.description || 'No description yet'}</div>
+                </td>
+                <td>
+                  {#if upstream.static_root}
+                    <span class="badge static">static</span>
+                    <span class="mono">{upstream.static_root}</span>
+                  {:else}
+                    <span class="mono">{upstream.addr}</span>
+                    {#if upstream.wireguard}<span class="badge wg">WG</span>{/if}
+                  {/if}
+                </td>
+                <td class="right">
+                  <button onclick={(e) => { e.stopPropagation(); editNodeRoute(host, upstream); }} class="btn ghost">Edit</button>
+                  <button onclick={(e) => { e.stopPropagation(); deleteNodeRoute(host); }} class="btn danger">Delete</button>
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      {:else}
+        <div class="muted">No services yet. Add one to use this node as an edge origin.</div>
+      {/if}
+
+      <details style="margin-top:1rem">
+        <summary class="muted">Advanced: edit the route table as JSON</summary>
+        <textarea bind:value={routesJson} rows="12" class="inp mono" spellcheck="false" style="margin-top:.6rem"></textarea>
+        <div class="help">Each key is a hostname served by this node. Use the same fields as the edge route editor. Changes apply on the next 30-second sync.</div>
+        <div class="check-row" style="margin-top:.75rem">
+          <button class="btn ghost" onclick={saveRoutesJson}>Save JSON</button>
+          <button class="btn ghost" onclick={() => (routesJson = JSON.stringify(nodeRoutes, null, 2))}>Reset JSON</button>
+        </div>
+      </details>
     </div>
   </div>
 </div>
+
+{#if showRouteEditor}
+  <RouteEditor
+    draft={routeDraft}
+    editingHost={editingRouteHost}
+    onSave={saveNodeRoute}
+    onClose={() => (showRouteEditor = false)}
+  />
+{/if}

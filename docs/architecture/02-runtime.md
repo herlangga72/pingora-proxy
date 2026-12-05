@@ -42,6 +42,7 @@ request lifecycle.
 | `DISABLE_NODE_TCP_CHECK` | `false` | Disable the background TCP probe. |
 | `DISABLE_TERMINAL` | `false` | Disable PTY session creation. |
 | `CONTROL_WG_IP` | `10.8.0.1` | Only this source address may call `/node-api/manage/*` on a node. |
+| `WG_ENDPOINT` | `203.0.113.10:51821` | Public `host:port` written into generated WireGuard client configs. |
 
 #### Logging and response handling
 

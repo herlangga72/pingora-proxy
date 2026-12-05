@@ -1,13 +1,14 @@
 <script>
   import NodeEditor from './NodeEditor.svelte';
 
-  let { nodes = $bindable([]), toast = () => {} } = $props();
+  let { nodes = $bindable([]), toast = () => {}, onOpenTool } = $props();
 
   let nodeName = $state('');
   let nodeHost = $state('');
   let nodeWgIp = $state('10.8.0.');
   let nodePort = $state(18080);
   let nodeInstall = $state('');
+  let generatedWireguard = $state(null);
   let showNodeEditor = $state(false);
   let nodeDraft = $state(null);
 
@@ -38,9 +39,10 @@
     const data = await res.json();
     nodes = [...nodes, data.node];
     nodeInstall = data.install;
+    generatedWireguard = data.wireguard || null;
     nodeName = '';
     nodeHost = '';
-    toast('Node created; copy the install command');
+    toast('Node created; copy the WireGuard client config');
   }
 
   async function delNode(node) {
@@ -80,6 +82,15 @@
       toast('Copy failed; select the command manually');
     }
   }
+
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(`${label} copied`);
+    } catch {
+      toast('Copy failed; select the text manually');
+    }
+  }
 </script>
 
 <div class="card">
@@ -90,11 +101,24 @@
     <input type="number" bind:value={nodePort} placeholder="Port" class="inp sm" />
     <button onclick={createNode} class="btn primary">Add Node</button>
   </div>
-  <div class="help" style="margin:-.6rem 0 1rem">Name is for display. Public host becomes the edge route. WireGuard IP and port are the node listener. The generated install command contains a one-time token.</div>
+  <div class="help" style="margin:-.6rem 0 1rem">Adding a node creates its WireGuard peer and a ready-to-use client config. The Pingora node app is optional: plain services are reached through the tunnel, while the app adds static serving and agent-based management.</div>
+  {#if generatedWireguard}
+    <div class="install-box" style="margin-bottom:1rem">
+      <div class="install-head">
+        <span>WireGuard client config for {generatedWireguard.interface}</span>
+        <button onclick={() => copyText(generatedWireguard.config, 'WireGuard config')} class="btn ghost">Copy config</button>
+      </div>
+      <pre class="cmd log-pre">{generatedWireguard.config || '(config generation failed)'}</pre>
+      <div class="muted" style="margin-top:.4rem">
+        Import this into the peer. The private key and preshared key are shown once.
+        {#if generatedWireguard.metadata_file}Saved as {generatedWireguard.metadata_file}.{/if}
+      </div>
+    </div>
+  {/if}
   {#if nodeInstall}
     <div class="install-box">
       <div class="install-head">
-        <span>Run on the node from the extracted bundle:</span>
+        <span>Optional Pingora node agent install command:</span>
         <button onclick={copyInstall} class="btn ghost">Copy</button>
       </div>
       <pre class="cmd">{nodeInstall}</pre>
@@ -109,7 +133,13 @@
       {#each nodes as n}
         <tr onclick={() => openNode(n)} class="row-click">
           <td class="bold">{n.name}<div class="muted">{n.id}</div></td>
-          <td class="mono">{n.host || '—'}</td>
+          <td class="mono">
+            {#if n.host}
+              <a href={`https://${n.host}`} target="_blank" rel="noreferrer" onclick={(e) => e.stopPropagation()}>{n.host}</a>
+            {:else}
+              —
+            {/if}
+          </td>
           <td>
             <div class="mono">{n.wg_interface || 'wg'} / {n.wg_name || 'unnamed peer'}</div>
             <div class="mono muted">{n.wg_ip}:{n.port}</div>
@@ -125,6 +155,8 @@
           <td>{n.routes_count}</td>
           <td class="muted">{formatAgo(n.last_seen_unix)}</td>
           <td class="right">
+            <button onclick={(e) => { e.stopPropagation(); onOpenTool?.('terminal', n.id); }} class="btn ghost">Terminal</button>
+            <button onclick={(e) => { e.stopPropagation(); onOpenTool?.('docker', n.id); }} class="btn ghost">Docker</button>
             <button onclick={(e) => { e.stopPropagation(); openNode(n); }} class="btn ghost">Manage</button>
             <button onclick={(e) => { e.stopPropagation(); toggleNode(n); }} class="btn ghost">{n.enabled ? 'Disable' : 'Enable'}</button>
             <button onclick={(e) => { e.stopPropagation(); delNode(n); }} class="btn danger">Delete</button>
@@ -141,6 +173,7 @@
     bind:nodes
     bind:nodeInstall
     {toast}
+    {onOpenTool}
     onClose={() => (showNodeEditor = false)}
   />
 {/if}

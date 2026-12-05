@@ -241,6 +241,137 @@ pub fn peer_links() -> Vec<PeerLink> {
     links
 }
 
+pub fn first_interface() -> Option<String> {
+    peer_links().into_iter().next().map(|link| link.interface)
+}
+
+/// Server public key and listen port for a client config.
+pub fn interface_info(interface: &str) -> Result<(String, u16), String> {
+    let value = status()?;
+    let interfaces = value["interfaces"].as_array().ok_or("no interfaces")?;
+    let iface = interfaces
+        .iter()
+        .find(|iface| iface["name"].as_str() == Some(interface))
+        .ok_or_else(|| format!("interface {interface} not found"))?;
+    Ok((
+        iface["public_key"].as_str().unwrap_or("").to_string(),
+        iface["listen_port"].as_u64().unwrap_or(0) as u16,
+    ))
+}
+
+pub fn client_config(
+    interface: &str,
+    private_key: &str,
+    wg_ip: &str,
+    preshared_key: &str,
+) -> Result<String, String> {
+    let (server_public, listen_port) = interface_info(interface)?;
+    if server_public.is_empty() || listen_port == 0 {
+        return Err("cannot read WireGuard server public key or listen port".to_string());
+    }
+    let endpoint = std::env::var("WG_ENDPOINT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "203.0.113.10:51821".to_string());
+    let psk_line = if preshared_key.is_empty() {
+        String::new()
+    } else {
+        format!("PresharedKey = {preshared_key}\n")
+    };
+    Ok(format!(
+        "[Interface]\nPrivateKey = {private_key}\nAddress = {wg_ip}/32\nDNS = 1.1.1.1, 8.8.8.8\n\n[Peer]\nPublicKey = {server_public}\n{psk_line}Endpoint = {endpoint}\nAllowedIPs = 10.8.0.0/20\nPersistentKeepalive = 25\n"
+    ))
+}
+
+/// Write a small wgc-style metadata file so the peer gets a friendly name in
+/// the WireGuard tab immediately, without waiting for an external tool.
+pub fn write_peer_metadata(
+    interface: &str,
+    name: &str,
+    public_key: &str,
+    private_key: &str,
+) -> Result<String, String> {
+    if !valid_interface(interface) || !valid_key(public_key) || !valid_key(private_key) {
+        return Err("invalid WireGuard metadata".to_string());
+    }
+    let dir = format!("/etc/wireguard/wgc-{interface}");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {dir}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let mut next = 1u32;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let Some(file_name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if let Some((prefix, _)) = file_name.split_once('-') {
+                if let Ok(value) = prefix.parse::<u32>() {
+                    next = next.max(value + 1);
+                }
+            }
+        }
+    }
+    let slug: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "peer" } else { slug };
+    let file = format!("{dir}/{next:04}-{slug}.toml");
+    let body = format!(
+        "# Warning: this is not a WireGuard config\n\
+         # This file uses TOML (toml.io) syntax, instead of WireGuard\n\
+         # WG Commander builds WireGuard config using files in this directory\n\
+         PublicKey = \"{public_key}\"\n\
+         PrivateKey = \"{private_key}\"\n\
+         ClientRoute = \"\"\n\
+         AddServerRoute = \"\"\n\
+         MTU = 0\n\
+         DNS = \"\"\n"
+    );
+    std::fs::write(&file, body).map_err(|e| format!("cannot write {file}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+pub fn remove_peer_metadata(interface: &str, public_key: &str) -> bool {
+    let dir = format!("/etc/wireguard/wgc-{interface}");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    let mut removed = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if !file_name.ends_with(".toml")
+            || file_name.contains(".bak")
+            || read_config_key(&path).as_deref() != Some(public_key)
+        {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed = true;
+        }
+    }
+    removed
+}
+
 pub fn add_peer(value: &serde_json::Value) -> Result<serde_json::Value, String> {
     let interface = value["interface"].as_str().unwrap_or("").trim();
     if !valid_interface(interface) {

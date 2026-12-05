@@ -627,14 +627,91 @@ pub async fn handle_admin(
         };
         let name = val["name"].as_str().unwrap_or("").trim();
         let host = val["host"].as_str().unwrap_or("").trim();
-        let wg_ip = val["wg_ip"].as_str().unwrap_or("").trim();
+        let wg_ip = val["wg_ip"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim();
         let port = val["port"].as_u64().unwrap_or(18080) as u16;
         if wg_ip.is_empty() {
             return send_response(session, 400, "text/plain", "wg_ip is required", &[]).await;
         }
-        let Some((view, token)) = nodes.create(name, host, wg_ip, port) else {
+        if wg_ip.parse::<std::net::IpAddr>().is_err() {
+            return send_response(session, 400, "text/plain", "wg_ip is not a valid IP", &[]).await;
+        }
+        let interface = val["wg_interface"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(wireguard::first_interface)
+            .unwrap_or_default();
+        if interface.is_empty() {
+            return send_response(
+                session,
+                400,
+                "text/plain",
+                "no WireGuard interface is available",
+                &[],
+            )
+            .await;
+        }
+        if wireguard::peer_links()
+            .iter()
+            .any(|link| link.wg_ip == wg_ip)
+        {
+            return send_response(
+                session,
+                409,
+                "text/plain",
+                "that WireGuard IP already has a peer",
+                &[],
+            )
+            .await;
+        }
+
+        // Adding a node primarily enrolls a WireGuard peer. The edge
+        // agent is optional; plain services are reachable through the tunnel.
+        let peer_value = serde_json::json!({
+            "interface": interface,
+            "allowed_ips": [format!("{wg_ip}/32")],
+            "generate": true,
+            "generate_psk": true
+        });
+        let peer = match wireguard::add_peer(&peer_value) {
+            Ok(peer) => peer,
+            Err(error) => {
+                return send_response(session, 400, "text/plain", error, &[]).await;
+            }
+        };
+        let public_key = peer["public_key"].as_str().unwrap_or("").to_string();
+        let private_key = peer["private_key"].as_str().unwrap_or("").to_string();
+        let preshared_key = peer["preshared_key"].as_str().unwrap_or("").to_string();
+        let client_config = wireguard::client_config(
+            &interface,
+            &private_key,
+            wg_ip,
+            &preshared_key,
+        )
+        .unwrap_or_default();
+        let peer_name = if name.is_empty() { wg_ip } else { name };
+        let metadata_file =
+            wireguard::write_peer_metadata(&interface, peer_name, &public_key, &private_key)
+                .unwrap_or_default();
+
+        let Some((mut view, token)) = nodes.create(name, host, wg_ip, port) else {
+            let _ = wireguard::remove_peer(&serde_json::json!({
+                "interface": interface,
+                "public_key": public_key
+            }));
             return send_response(session, 500, "text/plain", "create failed", &[]).await;
         };
+        if let Some(updated) = nodes.set_wg_identity(&view.id, &interface, &public_key) {
+            view = updated;
+        }
         if !host.is_empty() {
             let addr = format!("{}:{}", wg_ip, port);
             let mut cfg = UpstreamConfig::plain(&addr);
@@ -649,7 +726,19 @@ pub async fn handle_admin(
             crate::store::persist_routes(db, routes_path, &routes.load());
         }
         let install = install_command(&oauth.admin_host, &token, &view);
-        let resp = serde_json::json!({ "node": view, "token": token, "install": install });
+        let resp = serde_json::json!({
+            "node": view,
+            "token": token,
+            "install": install,
+            "wireguard": {
+                "interface": interface,
+                "public_key": public_key,
+                "private_key": private_key,
+                "preshared_key": preshared_key,
+                "config": client_config,
+                "metadata_file": metadata_file
+            }
+        });
         return send_response(session, 200, "application/json", resp.to_string(), &[]).await;
     }
 
@@ -765,6 +854,25 @@ pub async fn handle_admin(
         let Some(id) = val["id"].as_str() else {
             return send_response(session, 400, "text/plain", "id is required", &[]).await;
         };
+        if let Some(node) = nodes.get(id) {
+            let enrolled = if !node.wg_public_key.is_empty() {
+                Some((node.wg_interface.clone(), node.wg_public_key.clone()))
+            } else {
+                wireguard::peer_links()
+                .into_iter()
+                .find(|link| link.wg_ip == node.wg_ip)
+                    .map(|link| (link.interface, link.public_key))
+            };
+            if let Some((interface, public_key)) = enrolled {
+                if let Err(error) = wireguard::remove_peer(&serde_json::json!({
+                    "interface": interface,
+                    "public_key": public_key
+                })) {
+                    log::warn!("could not remove WireGuard peer for node {id}: {error}");
+                }
+                wireguard::remove_peer_metadata(&interface, &public_key);
+            }
+        }
         let removed = nodes.delete(id);
         if let Some(node) = removed {
             if !node.host.is_empty() {

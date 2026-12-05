@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
 
-  let { toast = () => {}, nodes = [], wgPeers = [] } = $props();
+  let { toast = () => {}, nodes = [], wgPeers = [], initialTarget = '' } = $props();
 
   let available = $state(true);
   let containers = $state([]);
@@ -10,7 +10,7 @@
   let busyId = $state('');
   let logs = $state(null);
   let logsLoading = $state(false);
-  let targetNode = $state('');
+  let targetNode = $state(initialTarget || '');
 
   function endpoint(path) {
     if (!targetNode) return `/api/${path}`;

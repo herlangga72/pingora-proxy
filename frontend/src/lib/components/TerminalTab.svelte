@@ -4,7 +4,7 @@
   import { FitAddon } from '@xterm/addon-fit';
   import '@xterm/xterm/css/xterm.css';
 
-  let { nodes = [], wgPeers = [] } = $props();
+  let { nodes = [], wgPeers = [], initialTarget = '' } = $props();
   let screenEl;
   let term;
   let fitAddon;
@@ -15,7 +15,7 @@
   let pollTimer;
   let pollGeneration = 0;
   let resizeTimer;
-  let targetNode = $state('');
+  let targetNode = $state(initialTarget || '');
   let sessionTarget = '';
 
   function endpointFor(target, path) {

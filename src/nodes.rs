@@ -25,6 +25,10 @@ pub struct NodeRecord {
     pub created_unix: u64,
     #[serde(default)]
     pub routes: FxHashMap<String, UpstreamConfig>,
+    #[serde(default)]
+    pub wg_interface: String,
+    #[serde(default)]
+    pub wg_public_key: String,
 }
 
 fn default_true() -> bool {
@@ -294,6 +298,8 @@ impl NodeRegistry {
             token_hash,
             created_unix: now_unix(),
             routes,
+            wg_interface: String::new(),
+            wg_public_key: String::new(),
         };
         let mut inner = self.inner.lock().unwrap();
         inner.nodes.insert(id.clone(), record.clone());
@@ -394,6 +400,22 @@ impl NodeRegistry {
         node.enabled = enabled;
         self.save_locked(&inner);
         true
+    }
+
+    pub fn set_wg_identity(
+        &self,
+        id: &str,
+        wg_interface: &str,
+        wg_public_key: &str,
+    ) -> Option<NodeView> {
+        let mut inner = self.inner.lock().ok()?;
+        let runtime = inner.runtime.get(id).cloned();
+        let node = inner.nodes.get_mut(id)?;
+        node.wg_interface = wg_interface.to_string();
+        node.wg_public_key = wg_public_key.to_string();
+        let view = self.view(node, runtime.as_ref(), now_unix());
+        self.save_locked(&inner);
+        Some(view)
     }
 
     pub fn delete(&self, id: &str) -> Option<NodeRecord> {

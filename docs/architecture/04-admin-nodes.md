@@ -144,13 +144,21 @@ latest handshake, and whether the tunnel is connected.
 
 ### 10.1 Create
 
-1. Generate a 32-byte random token, hex encoded.
-2. Store its SHA-256 hash.
-3. Generate a unique `node-xxxxxxxx` id.
-4. If a public host was supplied, seed the node's local routes with a static
+1. Create a WireGuard peer for the supplied `wg_ip` with a generated keypair
+   and preshared key, persist it with `wg-quick save`, and write a named
+   `wgc-<interface>` metadata file.
+2. Return a ready-to-import WireGuard client config. The private key and PSK
+   are shown once.
+3. Generate a 32-byte random token, hex encoded, and store its SHA-256 hash.
+4. Generate a unique `node-xxxxxxxx` id.
+5. If a public host was supplied, seed the node's local routes with a static
    route pointing at `/srv/pingora-node`.
-5. Save the registry.
-6. Return the one-time token and a ready-to-run install command.
+6. Save the registry.
+7. Return the one-time token and an optional agent install command.
+
+The Pingora node agent is not required for routing: the control plane reaches
+the peer's services over WireGuard. The agent is only needed for serving static
+files directly on the node and for agent-based remote management.
 
 The control plane also adds a public route from the node host to
 `wg_ip:port` with `protocol=h1`.
@@ -188,7 +196,8 @@ route configuration for the old host is not preserved.
 
 ### 10.4 Delete and rotate
 
-- Delete removes the node record and its public host route.
+- Delete removes the node record, its public host route, and the WireGuard peer
+  that matches the node's `wg_ip`.
 - Token rotation replaces the hash. The old install command stops working on
   the next pull.
 

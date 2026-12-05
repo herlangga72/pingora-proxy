@@ -29,6 +29,8 @@
   let users = $state([]);
   let nodes = $state([]);
   let wgPeers = $state([]);
+  let dockerTarget = $state('');
+  let terminalTarget = $state('');
   let stats = $state({
     rssMb: 0,
     heapMb: 0,
@@ -41,6 +43,9 @@
 
   let title = $derived(titles[activeTab] || 'PingoraOS');
   let upstreams = $derived(stats.upstreams || {});
+  let unregisteredPeers = $derived(
+    wgPeers.filter((peer) => !nodes.some((node) => node.wg_ip === peer.wg_ip))
+  );
 
   function toast(msg) {
     toastMsg = msg;
@@ -57,6 +62,18 @@
         interface: iface.name
       }))
     );
+  }
+
+  function openNodeTool(tool, target) {
+    if (tool === 'docker') dockerTarget = target;
+    if (tool === 'terminal') terminalTarget = target;
+    activeTab = tool;
+  }
+
+  function selectTab(tab) {
+    if (tab === 'docker') dockerTarget = '';
+    if (tab === 'terminal') terminalTarget = '';
+    activeTab = tab;
   }
 
   onMount(async () => {
@@ -94,7 +111,7 @@
     nodesCount={nodes.length}
     usersCount={users.length}
     heapMb={stats.heapMb}
-    onSelect={(tab) => (activeTab = tab)}
+    onSelect={selectTab}
   />
 
   <div class="content">
@@ -106,13 +123,13 @@
       {:else if activeTab === 'certs'}
         <CertsTab bind:certs {toast} />
       {:else if activeTab === 'nodes'}
-        <NodesTab bind:nodes {toast} />
+        <NodesTab bind:nodes {toast} onOpenTool={openNodeTool} />
       {:else if activeTab === 'wireguard'}
         <WireGuardTab {toast} />
       {:else if activeTab === 'docker'}
-        <DockerTab {toast} {nodes} {wgPeers} />
+        <DockerTab {toast} {nodes} wgPeers={unregisteredPeers} initialTarget={dockerTarget} />
       {:else if activeTab === 'terminal'}
-        <TerminalTab {nodes} {wgPeers} />
+        <TerminalTab {nodes} wgPeers={unregisteredPeers} initialTarget={terminalTarget} />
       {:else if activeTab === 'users'}
         <UsersTab bind:users {toast} />
       {:else}
