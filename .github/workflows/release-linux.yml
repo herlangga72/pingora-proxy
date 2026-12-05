@@ -54,6 +54,8 @@ jobs:
             patch=$(( patch + 1 ))
             tag="v${major}.${minor}.${patch}"
           done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$tag" -m "PingoraOS $tag"
           git push origin "refs/tags/$tag"
           echo "ref=$tag" >> "$GITHUB_OUTPUT"
