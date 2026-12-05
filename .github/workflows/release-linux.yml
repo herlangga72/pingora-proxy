@@ -2,6 +2,8 @@ name: Linux builds
 
 on:
   push:
+    branches:
+      - production
     tags:
       - "v*"
   workflow_dispatch:
@@ -13,7 +15,7 @@ on:
 
 concurrency:
   group: linux-builds-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -22,6 +24,62 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.combined.outputs.ref }}
+      tag: ${{ steps.combined.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create production release tag
+        id: release
+        if: github.ref == 'refs/heads/production'
+        run: |
+          set -euo pipefail
+          latest="$(git tag -l 'v*' --sort=-v:refname | head -n1)"
+          if [ -z "$latest" ]; then
+            latest="v0.0.0"
+          fi
+          base="${latest#v}"
+          IFS=. read -r major minor patch <<< "$base"
+          patch=$(( ${patch:-0} + 1 ))
+          tag="v${major}.${minor}.${patch}"
+          while git rev-parse -q --verify "refs/tags/$tag" >/dev/null; do
+            patch=$(( patch + 1 ))
+            tag="v${major}.${minor}.${patch}"
+          done
+          git tag -a "$tag" -m "PingoraOS $tag"
+          git push origin "refs/tags/$tag"
+          echo "ref=$tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Use existing ref
+        id: existing
+        if: github.ref != 'refs/heads/production'
+        run: |
+          tag=""
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          fi
+          echo "ref=$GITHUB_REF" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Combine outputs
+        id: combined
+        run: |
+          ref="${{ steps.release.outputs.ref || steps.existing.outputs.ref }}"
+          tag="${{ steps.release.outputs.tag || steps.existing.outputs.tag }}"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   frontend:
     name: Build frontend once
     runs-on: ubuntu-22.04
@@ -68,7 +126,7 @@ jobs:
 
   build:
     name: ${{ matrix.name }}
-    needs: frontend
+    needs: [frontend, version]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -106,6 +164,8 @@ jobs:
             cross: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
 
       - name: Download frontend build
         uses: actions/download-artifact@v4
@@ -167,8 +227,8 @@ jobs:
 
   release:
     name: Attach binaries to release
-    if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.tag != '' }}
-    needs: build
+    if: ${{ github.ref == 'refs/heads/production' || startsWith(github.ref, 'refs/tags/v') || inputs.tag != '' }}
+    needs: [build, version]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -185,7 +245,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: PingoraOS ${{ inputs.tag || github.ref_name }} (${{ steps.short-sha.outputs.sha }})
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: PingoraOS ${{ needs.version.outputs.tag }} (${{ steps.short-sha.outputs.sha }})
           files: artifacts/*
           generate_release_notes: true

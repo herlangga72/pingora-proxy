@@ -98,6 +98,10 @@ float). It builds the frontend once and passes the result to every Rust job.
 Use `x86_64-v3` on modern CPUs, `v2` on older x86-64 machines, and the generic
 build when the target CPU is unknown.
 
+Merging into the `production` branch creates the next patch release tag
+(`v0.1.0` to `v0.1.1`), builds all five targets, and publishes the binaries to
+the GitHub release automatically.
+
 ### Install the control plane
 
 ```bash
