@@ -44,6 +44,7 @@ NODE_NAME=$NODE_NAME
 NODE_CONFIG_URL=$NODE_CONFIG_URL
 NODE_CONFIG_TOKEN=$NODE_CONFIG_TOKEN
 NODE_SYNC_SERVICE=$NODE_SYNC_SERVICE
+CONTROL_WG_IP=10.8.0.1
 CONNECTION_LOG_DIR=/var/log/pingora-proxy
 CONNECTION_LOG_RETENTION_DAYS=7
 CONNECTION_LOG_BODIES=0
@@ -57,6 +58,7 @@ ensure_env() {
     grep -q "^$1=" /etc/pingora-proxy/node.env || echo "$1=$2" >> /etc/pingora-proxy/node.env
 }
 ensure_env NODE_NAME "$NODE_NAME"
+ensure_env CONTROL_WG_IP 10.8.0.1
 ensure_env CONNECTION_LOG_DIR /var/log/pingora-proxy
 ensure_env CONNECTION_LOG_RETENTION_DAYS 7
 ensure_env CONNECTION_LOG_BODIES 0

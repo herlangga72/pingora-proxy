@@ -76,6 +76,19 @@ All routes below require a valid admin session unless stated otherwise.
 | `GET` | `/api/certs` | Read `certs.json`. |
 | `POST` | `/api/certs` | Add or replace a certificate mapping. |
 | `DELETE` | `/api/certs` | Remove a certificate mapping. |
+| `GET` | `/api/wireguard` | Interfaces, peers, handshakes, and names from the WireGuard config files. |
+| `POST` | `/api/wireguard/peers` | Add a peer and save the interface config. |
+| `DELETE` | `/api/wireguard/peers` | Remove a peer and save the interface config. |
+| `GET` | `/api/docker` | Container list on the control plane. |
+| `POST` | `/api/docker/action` | Start, stop, restart, pause, or unpause a container. |
+| `GET` | `/api/docker/logs` | Tail container logs. |
+| `POST` | `/api/terminal/sessions` | Open a PTY session. |
+| `DELETE` | `/api/terminal/sessions` | Close a PTY session. |
+| `POST` | `/api/terminal/input` | Send base64 input. |
+| `POST` | `/api/terminal/resize` | Resize the PTY. |
+| `GET` | `/api/terminal/output` | Read output from a cursor. |
+| `*` | `/api/manage/<rest>?node=<id>` | Proxy the same management APIs to a registered node. |
+| `*` | `/api/manage/<rest>?peer=<ip>` | Proxy to any WireGuard peer on port 18080. The peer must be in `wg show`; this is not a generic forward proxy. |
 
 Body size for admin API requests is capped at 1 MiB. Larger bodies return
 `413`.
@@ -121,8 +134,13 @@ binary.
 
 ## 10. Node registry and synchronization
 
-`NodeRegistry` is shared through `Arc<Mutex<Inner>>` and persisted to
-`nodes.json` as pretty JSON with mode `0600`. Only token hashes are stored.
+`NodeRegistry` is shared through `Arc<Mutex<Inner>>` and persisted to SQLite
+(`DB_FILE`) on the control plane. If `DB_FILE` is unset it falls back to
+`nodes.json`. Only token hashes are stored.
+
+`/api/nodes` joins each node's `wg_ip` with the peer table, so the list shows the
+WireGuard interface, the friendly peer name from `wgc-<iface>` filenames, the
+latest handshake, and whether the tunnel is connected.
 
 ### 10.1 Create
 
@@ -137,7 +155,7 @@ binary.
 The control plane also adds a public route from the node host to
 `wg_ip:port` with `protocol=h1`.
 
-### 10.2 Pull and heartbeat
+### 10.2 Pull, heartbeat, and TCP liveness
 
 Every 30 seconds, the node timer runs `pingora-node-sync`:
 
@@ -148,7 +166,18 @@ Every 30 seconds, the node timer runs `pingora-node-sync`:
 5. If it changed, install the new file and restart `NODE_SYNC_SERVICE`
    (`pingora-node.service`).
 
-The pull itself is the heartbeat. There is no separate liveness protocol.
+The pull updates the node's hostname, version, and last-seen metadata.
+
+Independently, the control plane runs a TCP monitor every 15 seconds. It opens a
+connection to `wg_ip:port` for every enabled node, in parallel, with a 1500 ms
+timeout. The Nodes tab shows `TCP open` or `TCP closed` plus the check age. A node
+is online only when its latest TCP check succeeded and is no more than 90
+seconds old. This catches a node whose sync timer still runs but whose Pingora
+listener is down, and a node whose listener is up even if its config pull is
+stale.
+
+The probe is controlled by `NODE_TCP_CHECK_INTERVAL_SECS`,
+`NODE_TCP_CHECK_TIMEOUT_MS`, and `DISABLE_NODE_TCP_CHECK`.
 
 ### 10.3 Update
 

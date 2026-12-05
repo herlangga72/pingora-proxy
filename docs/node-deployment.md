@@ -185,9 +185,11 @@ X-Node-Port: <listener-port>
 Nodes are stored in `/etc/pingora-proxy/nodes.json` (0600) on the control
 plane. Each node has its own ID, token hash, WireGuard address/port, public
 host, and local route table. The admin UI creates and manages them. The token
-selects the node, and the pull doubles as a heartbeat. A successful pull marks
-the node online for 120 seconds. On the node, `pingora-node-sync.timer` runs
-every 30 seconds:
+selects the node. The pull records hostname, version, and last-seen metadata.
+Independently, the control plane runs a TCP check against every enabled node's
+`wg_ip:port` every 15 seconds. The Nodes tab shows `TCP open` or `TCP closed`
+plus the check age, and only a recent successful TCP check marks the node
+online. On the node, `pingora-node-sync.timer` runs every 30 seconds:
 
 1. reads `NODE_CONFIG_URL` and `NODE_CONFIG_TOKEN` from `node.env`;
 2. downloads the JSON;
@@ -253,8 +255,8 @@ The admin UI has a **Nodes** tab:
 - The control plane creates the node record, adds the public host route to the
   data-plane route table, and shows a one-time install command containing the
   per-node token.
-- The table shows online/offline, hostname/version, WireGuard endpoint, route
-  count, and last-seen time.
+- The table shows online/offline, TCP check state and age, hostname/version,
+  WireGuard endpoint, route count, and last-seen time.
 - **Manage** opens the node identity, its local route JSON, and token rotation.
   The local route table is what that node pulls and serves behind the edge.
 - **Disable** stops config pulls and marks the node offline; **Delete** removes

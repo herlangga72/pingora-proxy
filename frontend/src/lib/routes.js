@@ -3,6 +3,7 @@ export const STATIC_FALLBACK = '127.0.0.1:1';
 export function blankRouteDraft() {
   return {
     host: '',
+    description: '',
     addr: '',
     backends: '',
     lb_mode: 'round_robin',
@@ -41,6 +42,7 @@ export function draftFromRoute(host, upstream) {
   const configured = new Set(upstream.compression || (upstream.gzip ? ['gzip'] : []));
   return {
     host,
+    description: upstream.description || '',
     addr: upstream.addr || '',
     backends: (upstream.backends || []).join(', '),
     lb_mode: upstream.lb_mode || 'round_robin',
@@ -109,6 +111,7 @@ export function buildUpstream(draft, mode) {
   const optionalNum = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
 
   return {
+    description: draft.description.trim(),
     addr: isStatic ? draft.addr.trim() || STATIC_FALLBACK : draft.addr.trim(),
     backends: isStatic ? [] : splitList(draft.backends),
     lb_mode: draft.lb_mode,

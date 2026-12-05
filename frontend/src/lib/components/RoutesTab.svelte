@@ -12,7 +12,7 @@
   let filteredRoutes = $derived(
     Object.entries(routes)
       .filter(([h, u]) => {
-        const haystack = `${h} ${u.addr || ''} ${u.static_root || ''}`.toLowerCase();
+        const haystack = `${h} ${u.description || ''} ${u.addr || ''} ${u.static_root || ''}`.toLowerCase();
         return !filter || haystack.includes(filter.toLowerCase());
       })
       .sort(([a], [b]) => a.localeCompare(b))
@@ -110,14 +110,17 @@
   </div>
   <table>
     <thead>
-      <tr><th>Host</th><th>Type / Target</th><th>Last Result</th><th class="right">Actions</th></tr>
+      <tr><th>Host / Purpose</th><th>Type / Target</th><th>Last Result</th><th class="right">Actions</th></tr>
     </thead>
     <tbody>
       {#each filteredRoutes as [h, u]}
         {@const st = upstreams[h]}
         {@const mode = routeMode(u)}
         <tr onclick={() => editRoute(h, u)} class="row-click">
-          <td class="bold">{h}</td>
+          <td>
+            <div class="bold">{h}</div>
+            <div class="muted">{u.description || 'No description yet'}</div>
+          </td>
           <td>
             {#if mode === 'static'}
               <span class="badge static">static</span>

@@ -103,17 +103,23 @@
   {/if}
   <table>
     <thead>
-      <tr><th>Node</th><th>Host</th><th>WG Endpoint</th><th>Status</th><th>Routes</th><th>Last Seen</th><th class="right">Actions</th></tr>
+      <tr><th>Node</th><th>Host</th><th>WireGuard</th><th>Status</th><th>Routes</th><th>Last Seen</th><th class="right">Actions</th></tr>
     </thead>
     <tbody>
       {#each nodes as n}
         <tr onclick={() => openNode(n)} class="row-click">
           <td class="bold">{n.name}<div class="muted">{n.id}</div></td>
           <td class="mono">{n.host || '—'}</td>
-          <td class="mono">{n.wg_ip}:{n.port}</td>
+          <td>
+            <div class="mono">{n.wg_interface || 'wg'} / {n.wg_name || 'unnamed peer'}</div>
+            <div class="mono muted">{n.wg_ip}:{n.port}</div>
+            <span class="status" class:ok={n.wg_connected} class:err={!n.wg_connected}>{n.wg_connected ? 'handshake' : 'no handshake'}</span>
+            {#if n.wg_endpoint}<div class="mono muted">{n.wg_endpoint}</div>{/if}
+          </td>
           <td>
             <span class="status" class:ok={n.online} class:err={!n.online}>{n.online ? 'online' : 'offline'}</span>
             {#if !n.enabled}<span class="badge">disabled</span>{/if}
+            <div class="muted">TCP {n.tcp_checked_unix ? (n.tcp_ok ? 'open' : 'closed') : 'not checked'} {formatAgo(n.tcp_checked_unix)}</div>
             <div class="muted">{n.hostname || ''} {n.version || ''}</div>
           </td>
           <td>{n.routes_count}</td>

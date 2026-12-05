@@ -235,6 +235,10 @@
     @apply text-rose-600;
   }
 
+  .status.warn {
+    @apply text-amber-600;
+  }
+
   .stats-grid {
     @apply grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4;
   }
@@ -342,6 +346,42 @@
 
   .callout code {
     @apply rounded bg-white/70 px-1 py-0.5 font-mono text-[10px] text-sd-primary;
+  }
+
+  .callout.error {
+    @apply border-rose-200 bg-rose-50 text-rose-800;
+  }
+
+  .wg-interface {
+    @apply mb-6 border-b border-sd-line pb-5 last:mb-0 last:border-b-0 last:pb-0;
+  }
+
+  .wg-head {
+    @apply mb-2 flex flex-wrap items-center justify-between gap-2;
+  }
+
+  .term-card {
+    @apply overflow-visible;
+  }
+
+  .term-screen {
+    @apply h-[68vh] min-h-[420px] overflow-hidden rounded-xl border border-slate-800 bg-[#0f1220] p-2;
+  }
+
+  .term-status {
+    @apply rounded-full bg-slate-100 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-sd-muted;
+  }
+
+  .term-status.connected {
+    @apply bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/15;
+  }
+
+  .term-status.error {
+    @apply bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/15;
+  }
+
+  .log-pre {
+    @apply max-h-[60vh] overflow-auto whitespace-pre-wrap break-words;
   }
 
   .modal-foot {

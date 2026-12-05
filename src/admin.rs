@@ -1,6 +1,7 @@
 use crate::config::{CertEntry, OAuthConfig, RouteEntry, UpstreamConfig, UpstreamStatus};
 use crate::nodes::{NodeMeta, NodeRegistry, NodeView};
 use crate::obs::search_connections;
+use crate::{docker, node_manage, terminal, wireguard};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
@@ -38,6 +39,53 @@ pub async fn send_response(
 
 const MAX_ADMIN_BODY: usize = 1024 * 1024;
 
+fn query_param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        if key == name {
+            Some(urlencoding::decode(value).ok()?.into_owned())
+        } else {
+            None
+        }
+    })
+}
+
+fn load_certs(db: Option<&crate::store::Db>) -> Vec<CertEntry> {
+    if let Some(db) = db {
+        if !db.certs_initialized().unwrap_or(false) {
+            let legacy: Vec<CertEntry> =
+                std::fs::read_to_string("/etc/pingora-proxy/certs.json")
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+            if let Err(error) = db.save_certs(&legacy) {
+                log::error!("cannot migrate certs to sqlite: {error}");
+            } else {
+                let _ = db.mark_certs_initialized();
+            }
+            return legacy;
+        }
+        return db.load_certs().unwrap_or_default();
+    }
+    std::fs::read_to_string("/etc/pingora-proxy/certs.json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn enrich_nodes_with_wireguard(nodes: &mut [NodeView]) {
+    let links = wireguard::peer_links();
+    for node in nodes {
+        if let Some(link) = links.iter().find(|link| link.wg_ip == node.wg_ip) {
+            node.wg_interface = link.interface.clone();
+            node.wg_name = link.name.clone();
+            node.wg_connected = link.latest_handshake_unix > 0;
+            node.wg_handshake_unix = link.latest_handshake_unix;
+            node.wg_endpoint = link.endpoint.clone();
+        }
+    }
+}
+
 fn install_command(admin_host: &str, token: &str, node: &NodeView) -> String {
     if node.host.is_empty() {
         format!(
@@ -52,7 +100,7 @@ fn install_command(admin_host: &str, token: &str, node: &NodeView) -> String {
     }
 }
 
-async fn read_admin_body(session: &mut Session) -> Result<Option<Vec<u8>>> {
+pub(crate) async fn read_admin_body(session: &mut Session) -> Result<Option<Vec<u8>>> {
     let mut body = Vec::new();
     while let Some(chunk) = session.read_request_body().await? {
         if body.len().saturating_add(chunk.len()) > MAX_ADMIN_BODY {
@@ -93,6 +141,7 @@ pub async fn handle_admin(
     uptime_secs: u64,
     write_lock: &Mutex<()>,
     routes_path: &PathBuf,
+    db: Option<&crate::store::Db>,
     oauth: &OAuthConfig,
     http_client: &reqwest::Client,
     nodes: &NodeRegistry,
@@ -335,6 +384,10 @@ pub async fn handle_admin(
         }
     }
 
+    if path.starts_with("/api/manage/") {
+        return node_manage::proxy(session, http_client, nodes).await;
+    }
+
     if path == "/api/users" && method == "GET" {
         let list: Vec<String> = users.load().iter().cloned().collect();
         return send_response(
@@ -347,6 +400,164 @@ pub async fn handle_admin(
         .await;
     }
 
+    if path == "/api/wireguard" && method == "GET" {
+        return match wireguard::status() {
+            Ok(value) => {
+                send_response(session, 200, "application/json", value.to_string(), &[]).await
+            }
+            Err(error) => send_response(session, 500, "text/plain", error, &[]).await,
+        };
+    }
+
+    if path == "/api/wireguard/peers" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        return match wireguard::add_peer(&value) {
+            Ok(response) => {
+                send_response(session, 200, "application/json", response.to_string(), &[]).await
+            }
+            Err(error) => send_response(session, 400, "text/plain", error, &[]).await,
+        };
+    }
+
+    if path == "/api/wireguard/peers" && method == "DELETE" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        return match wireguard::remove_peer(&value) {
+            Ok(response) => {
+                send_response(session, 200, "application/json", response.to_string(), &[]).await
+            }
+            Err(error) => send_response(session, 400, "text/plain", error, &[]).await,
+        };
+    }
+
+    if path == "/api/docker" && method == "GET" {
+        return send_response(
+            session,
+            200,
+            "application/json",
+            docker::list().to_string(),
+            &[],
+        )
+        .await;
+    }
+
+    if path == "/api/docker/action" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        return match docker::action(&value) {
+            Ok(response) => {
+                send_response(session, 200, "application/json", response.to_string(), &[]).await
+            }
+            Err(error) => send_response(session, 400, "text/plain", error, &[]).await,
+        };
+    }
+
+    if path == "/api/docker/logs" && method == "GET" {
+        let id = query_param(&query, "id").unwrap_or_default();
+        let tail = query_param(&query, "tail")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(200);
+        let value = serde_json::json!({ "id": id, "tail": tail });
+        return match docker::logs(&value) {
+            Ok(response) => {
+                send_response(session, 200, "application/json", response.to_string(), &[]).await
+            }
+            Err(error) => send_response(session, 400, "text/plain", error, &[]).await,
+        };
+    }
+
+    if path == "/api/terminal/sessions" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&body_buf).unwrap_or_else(|_| serde_json::json!({}));
+        let cols = value["cols"].as_u64().unwrap_or(120) as u16;
+        let rows = value["rows"].as_u64().unwrap_or(32) as u16;
+        return match terminal::TerminalManager::global().create(cols, rows) {
+            Ok(id) => {
+                let response = serde_json::json!({ "id": id });
+                send_response(session, 200, "application/json", response.to_string(), &[]).await
+            }
+            Err(error) => send_response(session, 400, "text/plain", error, &[]).await,
+        };
+    }
+
+    if path == "/api/terminal/sessions" && method == "DELETE" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&body_buf).unwrap_or_else(|_| serde_json::json!({}));
+        let id = value["id"].as_str().unwrap_or("");
+        return match terminal::TerminalManager::global().close(id) {
+            Ok(()) => send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await,
+            Err(error) => send_response(session, 400, "text/plain", error, &[]).await,
+        };
+    }
+
+    if path == "/api/terminal/input" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&body_buf).unwrap_or_else(|_| serde_json::json!({}));
+        let id = value["id"].as_str().unwrap_or("");
+        let data = value["data"].as_str().unwrap_or("");
+        return match terminal::decode_input(data)
+            .and_then(|bytes| terminal::TerminalManager::global().input(id, &bytes))
+        {
+            Ok(()) => send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await,
+            Err(error) => send_response(session, 400, "text/plain", error, &[]).await,
+        };
+    }
+
+    if path == "/api/terminal/resize" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&body_buf).unwrap_or_else(|_| serde_json::json!({}));
+        let id = value["id"].as_str().unwrap_or("");
+        let cols = value["cols"].as_u64().unwrap_or(120) as u16;
+        let rows = value["rows"].as_u64().unwrap_or(32) as u16;
+        return match terminal::TerminalManager::global().resize(id, cols, rows) {
+            Ok(()) => send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await,
+            Err(error) => send_response(session, 400, "text/plain", error, &[]).await,
+        };
+    }
+
+    if path == "/api/terminal/output" && method == "GET" {
+        let id = query_param(&query, "id").unwrap_or_default();
+        let cursor = query_param(&query, "cursor")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        return match terminal::TerminalManager::global().output(&id, cursor) {
+            Ok((cursor, data, alive)) => {
+                let response = serde_json::json!({
+                    "cursor": cursor,
+                    "data": terminal::encode_output(&data),
+                    "alive": alive
+                });
+                send_response(session, 200, "application/json", response.to_string(), &[]).await
+            }
+            Err(error) => send_response(session, 404, "text/plain", error, &[]).await,
+        };
+    }
+
     if path == "/api/users" && method == "POST" {
         let Some(body_buf) = read_admin_body(session).await? else {
             return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
@@ -357,9 +568,11 @@ pub async fn handle_admin(
                 let _lock = write_lock.lock().await;
                 let mut next = (**users.load()).clone();
                 next.insert(email);
-                if let Ok(json) = serde_json::to_string_pretty(&next) {
-                    let _ = std::fs::write("/etc/pingora-proxy/users.json", json);
-                }
+                crate::store::persist_users(
+                    db,
+                    std::path::Path::new("/etc/pingora-proxy/users.json"),
+                    &next,
+                );
                 users.store(Arc::new(next));
                 return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
                     .await;
@@ -381,9 +594,11 @@ pub async fn handle_admin(
             let _lock = write_lock.lock().await;
             let mut next = (**users.load()).clone();
             next.remove(&email);
-            if let Ok(json) = serde_json::to_string_pretty(&next) {
-                let _ = std::fs::write("/etc/pingora-proxy/users.json", json);
-            }
+            crate::store::persist_users(
+                db,
+                std::path::Path::new("/etc/pingora-proxy/users.json"),
+                &next,
+            );
             users.store(Arc::new(next));
             return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
         }
@@ -397,7 +612,9 @@ pub async fn handle_admin(
     }
 
     if path == "/api/nodes" && method == "GET" {
-        let json = serde_json::to_string(&nodes.list()).unwrap_or_else(|_| "[]".to_string());
+        let mut list = nodes.list();
+        enrich_nodes_with_wireguard(&mut list);
+        let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
         return send_response(session, 200, "application/json", json, &[]).await;
     }
 
@@ -429,9 +646,7 @@ pub async fn handle_admin(
                 next.insert(host.to_string(), cfg);
                 routes.store(Arc::new(next));
             }
-            if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
-                let _ = std::fs::write(routes_path, json);
-            }
+            crate::store::persist_routes(db, routes_path, &routes.load());
         }
         let install = install_command(&oauth.admin_host, &token, &view);
         let resp = serde_json::json!({ "node": view, "token": token, "install": install });
@@ -478,9 +693,7 @@ pub async fn handle_admin(
                 next.insert(host.to_string(), cfg);
             }
             routes.store(Arc::new(next));
-            if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
-                let _ = std::fs::write(routes_path, json);
-            }
+            crate::store::persist_routes(db, routes_path, &routes.load());
         }
         let resp = serde_json::json!({ "node": view });
         return send_response(session, 200, "application/json", resp.to_string(), &[]).await;
@@ -558,9 +771,7 @@ pub async fn handle_admin(
                 let mut next = (**routes.load()).clone();
                 next.remove(&node.host);
                 routes.store(Arc::new(next));
-                if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
-                    let _ = std::fs::write(routes_path, json);
-                }
+                crate::store::persist_routes(db, routes_path, &routes.load());
             }
             return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
         }
@@ -580,9 +791,7 @@ pub async fn handle_admin(
                 next.insert(entry.host.trim().to_string(), entry.upstream);
                 routes.store(Arc::new(next));
             }
-            if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
-                let _ = std::fs::write(routes_path, json);
-            }
+            crate::store::persist_routes(db, routes_path, &routes.load());
             return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
         }
         return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
@@ -600,9 +809,7 @@ pub async fn handle_admin(
                     next.remove(host);
                     routes.store(Arc::new(next));
                 }
-                if let Ok(json) = serde_json::to_string_pretty(&**routes.load()) {
-                    let _ = std::fs::write(routes_path, json);
-                }
+                crate::store::persist_routes(db, routes_path, &routes.load());
                 return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
                     .await;
             }
@@ -758,16 +965,14 @@ pub async fn handle_admin(
                     cert_path: format!("/etc/letsencrypt/live/{}/fullchain.pem", clean),
                     key_path: format!("/etc/letsencrypt/live/{}/privkey.pem", clean),
                 };
-                let mut certs: Vec<CertEntry> =
-                    std::fs::read_to_string("/etc/pingora-proxy/certs.json")
-                        .ok()
-                        .and_then(|s| serde_json::from_str(&s).ok())
-                        .unwrap_or_default();
+                let mut certs: Vec<CertEntry> = load_certs(db);
                 certs.retain(|c| c.pattern != entry.pattern);
                 certs.push(entry);
-                if let Ok(json) = serde_json::to_string_pretty(&certs) {
-                    let _ = std::fs::write("/etc/pingora-proxy/certs.json", json);
-                }
+                crate::store::persist_certs(
+                    db,
+                    std::path::Path::new("/etc/pingora-proxy/certs.json"),
+                    &certs,
+                );
                 return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
                     .await;
             }
@@ -777,8 +982,7 @@ pub async fn handle_admin(
     }
 
     if path == "/api/certs" && method == "GET" {
-        let data = std::fs::read_to_string("/etc/pingora-proxy/certs.json")
-            .unwrap_or_else(|_| "[]".to_string());
+        let data = serde_json::to_string(&load_certs(db)).unwrap_or_else(|_| "[]".to_string());
         return send_response(session, 200, "application/json", data, &[]).await;
     }
 
@@ -787,16 +991,14 @@ pub async fn handle_admin(
             return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
         };
         if let Ok(entry) = serde_json::from_slice::<CertEntry>(&body_buf) {
-            let mut certs: Vec<CertEntry> =
-                std::fs::read_to_string("/etc/pingora-proxy/certs.json")
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
+            let mut certs: Vec<CertEntry> = load_certs(db);
             certs.retain(|c| c.pattern != entry.pattern);
             certs.push(entry);
-            if let Ok(json) = serde_json::to_string_pretty(&certs) {
-                let _ = std::fs::write("/etc/pingora-proxy/certs.json", json);
-            }
+            crate::store::persist_certs(
+                db,
+                std::path::Path::new("/etc/pingora-proxy/certs.json"),
+                &certs,
+            );
             return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
         }
         return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
@@ -808,15 +1010,13 @@ pub async fn handle_admin(
         };
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) {
             if let Some(pattern) = val["pattern"].as_str() {
-                let mut certs: Vec<CertEntry> =
-                    std::fs::read_to_string("/etc/pingora-proxy/certs.json")
-                        .ok()
-                        .and_then(|s| serde_json::from_str(&s).ok())
-                        .unwrap_or_default();
+                let mut certs: Vec<CertEntry> = load_certs(db);
                 certs.retain(|c| c.pattern != pattern);
-                if let Ok(json) = serde_json::to_string_pretty(&certs) {
-                    let _ = std::fs::write("/etc/pingora-proxy/certs.json", json);
-                }
+                crate::store::persist_certs(
+                    db,
+                    std::path::Path::new("/etc/pingora-proxy/certs.json"),
+                    &certs,
+                );
                 return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
                     .await;
             }

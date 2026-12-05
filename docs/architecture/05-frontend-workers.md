@@ -32,6 +32,9 @@ frontend/src/routes/+page.svelte
     ├── CertsTab.svelte
     ├── NodesTab.svelte
     │   └── NodeEditor.svelte
+    ├── WireGuardTab.svelte
+    ├── DockerTab.svelte
+    ├── TerminalTab.svelte
     ├── UsersTab.svelte
     └── SystemTab.svelte
 ```
@@ -51,6 +54,7 @@ Each tab owns its own form state and API calls. Child reassignment of a
 `RoutesTab.svelte`:
 
 - filters routes by host, upstream address, or static directory;
+- shows the route description under the host so old services stay identifiable;
 - opens the editor for a new or existing route;
 - validates and serializes the route;
 - calls `/api/routes` and refreshes the list;
@@ -75,6 +79,7 @@ and a proxy save clears `static_root`.
 `src/lib/routes.js` owns:
 
 - `blankRouteDraft()`;
+- `description` (human purpose stored with the route);
 - `draftFromRoute()`;
 - `validateDraft()`;
 - `buildUpstream()`;
@@ -113,12 +118,30 @@ the admin API and used to create a temporary certbot credentials file with mode
 - the node-local route JSON editor;
 - save/reset actions.
 
-### 12.6 System tab
+### 12.6 WireGuard, Docker, and Terminal tabs
+
+`WireGuardTab.svelte` lists every interface and peer. Peer names come from the
+`/etc/wireguard/wgc-<interface>/*.toml` filenames, with the public key shown
+underneath as secondary information. Adding a peer returns the private and
+preshared key once; removing a peer saves the interface with `wg-quick save`.
+
+`DockerTab.svelte` lists containers and supports start/stop/restart/logs.
+`TerminalTab.svelte` runs an xterm.js PTY. Both have a target picker:
+
+- **Control plane** calls `/api/docker` and `/api/terminal/*` locally.
+- **Node** calls `/api/manage/*?node=<id>`.
+- **WireGuard peer** calls `/api/manage/*?peer=<wg_ip>` and assumes the peer runs
+  the node agent on port 18080.
+
+The terminal binds an open session to the target that created it, so changing
+the dropdown mid-session cannot send input or close the wrong PTY.
+
+### 12.7 System tab
 
 `SystemTab.svelte` refreshes `/api/status` on mount and provides connection log
 search. The parent shell also fetches status once for the sidebar heap value.
 
-### 12.7 Styling
+### 12.8 Styling
 
 `app.css` uses Tailwind `@apply` component classes. Design tokens are in
 `tailwind.config.js`:

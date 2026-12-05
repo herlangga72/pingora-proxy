@@ -5,6 +5,9 @@
     { id: 'routes', label: 'Routes' },
     { id: 'certs', label: 'TLS Certs' },
     { id: 'nodes', label: 'Edge Nodes' },
+    { id: 'wireguard', label: 'WireGuard' },
+    { id: 'docker', label: 'Docker' },
+    { id: 'terminal', label: 'Terminal' },
     { id: 'users', label: 'Users' },
     { id: 'system', label: 'System' }
   ];

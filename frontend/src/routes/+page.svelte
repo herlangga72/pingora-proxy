@@ -6,6 +6,9 @@
   import RoutesTab from '$lib/components/RoutesTab.svelte';
   import CertsTab from '$lib/components/CertsTab.svelte';
   import NodesTab from '$lib/components/NodesTab.svelte';
+  import WireGuardTab from '$lib/components/WireGuardTab.svelte';
+  import DockerTab from '$lib/components/DockerTab.svelte';
+  import TerminalTab from '$lib/components/TerminalTab.svelte';
   import UsersTab from '$lib/components/UsersTab.svelte';
   import SystemTab from '$lib/components/SystemTab.svelte';
 
@@ -13,6 +16,9 @@
     routes: 'Routing & Upstreams',
     certs: 'TLS Certificates',
     nodes: 'Edge Nodes',
+    wireguard: 'WireGuard Mesh',
+    docker: 'Docker Containers',
+    terminal: 'Server Terminal',
     users: 'Access Control',
     system: 'System Status'
   };
@@ -22,6 +28,7 @@
   let certs = $state([]);
   let users = $state([]);
   let nodes = $state([]);
+  let wgPeers = $state([]);
   let stats = $state({
     rssMb: 0,
     heapMb: 0,
@@ -40,7 +47,20 @@
     setTimeout(() => (toastMsg = ''), 2500);
   }
 
+  async function loadPeers() {
+    const res = await fetch('/api/wireguard');
+    if (!res.ok) return;
+    const data = await res.json();
+    wgPeers = (data.interfaces || []).flatMap((iface) =>
+      (iface.peers || []).map((peer) => ({
+        ...peer,
+        interface: iface.name
+      }))
+    );
+  }
+
   onMount(async () => {
+    loadPeers();
     const [rRes, cRes, sRes, uRes, nRes] = await Promise.all([
       fetch('/api/routes'),
       fetch('/api/certs'),
@@ -87,6 +107,12 @@
         <CertsTab bind:certs {toast} />
       {:else if activeTab === 'nodes'}
         <NodesTab bind:nodes {toast} />
+      {:else if activeTab === 'wireguard'}
+        <WireGuardTab {toast} />
+      {:else if activeTab === 'docker'}
+        <DockerTab {toast} {nodes} {wgPeers} />
+      {:else if activeTab === 'terminal'}
+        <TerminalTab {nodes} {wgPeers} />
       {:else if activeTab === 'users'}
         <UsersTab bind:users {toast} />
       {:else}

@@ -23,6 +23,7 @@ request lifecycle.
 | `GRACE_PERIOD_SECONDS` | `30` | Pingora graceful shutdown window. |
 | `TRUST_FORWARDED_PROTO` | `false` | Trust `X-Forwarded-Proto: https` from the peer. |
 | `ROUTES_FILE` | `/etc/pingora-proxy/routes.json` | Public route table. |
+| `DB_FILE` | empty | SQLite database path on the control plane. When set, routes/users/nodes/certs are stored there and the JSON files are imported once. Leave empty on edge nodes. |
 
 #### Admin and OAuth
 
@@ -36,6 +37,11 @@ request lifecycle.
 | `NODES_FILE` | `/etc/pingora-proxy/nodes.json` | Node registry. |
 | `NODE_CONFIG_TOKEN` | empty | Shared bearer token for the legacy `/node-config` endpoint. |
 | `NODE_ROUTES_FILE` | `/etc/pingora-proxy/node-routes.json` | Static local route file used by `/node-config`. |
+| `NODE_TCP_CHECK_INTERVAL_SECS` | `15` | Interval for TCP probes to every enabled node listener. |
+| `NODE_TCP_CHECK_TIMEOUT_MS` | `1500` | Per-peer TCP connect timeout. |
+| `DISABLE_NODE_TCP_CHECK` | `false` | Disable the background TCP probe. |
+| `DISABLE_TERMINAL` | `false` | Disable PTY session creation. |
+| `CONTROL_WG_IP` | `10.8.0.1` | Only this source address may call `/node-api/manage/*` on a node. |
 
 #### Logging and response handling
 
@@ -67,24 +73,29 @@ matter at runtime.
 |---|---|---|
 | `/etc/pingora-proxy/pingora-proxy.env` | control | `0600`, loaded by systemd. |
 | `/etc/pingora-proxy/node.env` | node | `0600`, loaded by `pingora-node.service`. |
-| `/etc/pingora-proxy/routes.json` | control/node | Public routes on the control plane, local routes on a node. |
-| `/etc/pingora-proxy/users.json` | control | Allowed Google emails. |
-| `/etc/pingora-proxy/nodes.json` | control | Node registry, token hashes, node-local routes. |
-| `/etc/pingora-proxy/certs.json` | control | Certificate metadata managed by the UI. |
+| `/etc/pingora-proxy/pingora.db` | control | SQLite store for routes, users, nodes, certs, and migration flags. WAL mode. |
+| `/etc/pingora-proxy/routes.json` | control/node | Legacy import source on the control plane; live local routes on a node. |
+| `/etc/pingora-proxy/users.json` | control | Legacy import source for the allowlist. |
+| `/etc/pingora-proxy/nodes.json` | control | Legacy import source for the node registry. |
+| `/etc/pingora-proxy/certs.json` | control | Legacy import source for certificate metadata. |
 | `/var/log/pingora-proxy/connections-YYYY-MM-DD.log` | both | Private JSONL request log, `0600`. |
 | `/srv/pingora-node/` | node | Default static directory. |
 | `/var/www/certbot/.well-known/acme-challenge/` | control | HTTP-01 challenge files. |
 
-Route updates are written directly to `routes.json`; the live process uses an
-in-memory clone swapped through `ArcSwap`. There is no database.
+The control plane writes routes, users, nodes, and certificates to SQLite in a
+single transaction per table. The live process still serves from an in-memory
+clone swapped through `ArcSwap`, so SQLite is only on the admin write path and
+startup. Edge nodes have no database: they keep their pulled `routes.json` and
+restart when it changes.
 
 ### 4.3 `UpstreamConfig`
 
-`src/config.rs` defines the route schema. Every field is serialized into
-`routes.json`. Fields marked `skip` are runtime-only.
+`src/config.rs` defines the route schema. Every field is serialized into the
+route store. Fields marked `skip` are runtime-only.
 
 | Field | Type | Effect |
 |---|---|---|
+| `description` | string | Human note explaining what the service does. Shown in the routes table. |
 | `addr` | string | Primary `host:port`. Also the placeholder for static routes. |
 | `backends` | string[] | Optional backend pool. If non-empty, it replaces `addr` for selection. |
 | `lb_mode` | enum | `round_robin`, `least_conn`, `ip_hash`, `random`. |
@@ -156,8 +167,13 @@ Runtime heartbeat data is kept in memory only:
 - hostname and version reported by the node;
 - observed WireGuard IP and port.
 
-A node is marked online when enabled and last seen within 120 seconds. Restarting
-the control plane clears runtime heartbeat data until the next pull.
+Every 15 seconds, the control plane opens a TCP connection to `wg_ip:port` for
+every enabled node. All checks run in parallel with a 1500 ms timeout. A node is
+online when it is enabled, its last TCP check succeeded, and that check is no
+more than three check intervals old (45 seconds by default). Config pulls still
+update hostname, version, and last-seen metadata, but the pull is no longer the
+primary liveness signal.
+Restarting the control plane clears runtime check data until the first probe.
 
 ---
 

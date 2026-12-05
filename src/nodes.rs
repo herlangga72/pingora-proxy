@@ -3,11 +3,11 @@ use rand::RngCore;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-const ONLINE_WINDOW_SECS: u64 = 120;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NodeRecord {
@@ -38,6 +38,8 @@ struct Runtime {
     version: String,
     wg_ip: String,
     port: u16,
+    tcp_ok: bool,
+    tcp_checked_unix: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -49,12 +51,24 @@ pub struct NodeView {
     pub port: u16,
     pub enabled: bool,
     pub online: bool,
+    pub tcp_ok: bool,
+    pub tcp_checked_unix: u64,
     pub last_seen_unix: u64,
     pub hostname: String,
     pub version: String,
     pub routes_count: usize,
     pub routes: FxHashMap<String, UpstreamConfig>,
     pub created_unix: u64,
+    #[serde(default)]
+    pub wg_interface: String,
+    #[serde(default)]
+    pub wg_name: String,
+    #[serde(default)]
+    pub wg_connected: bool,
+    #[serde(default)]
+    pub wg_handshake_unix: u64,
+    #[serde(default)]
+    pub wg_endpoint: String,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -75,12 +89,42 @@ struct Inner {
 pub struct NodeRegistry {
     inner: Arc<Mutex<Inner>>,
     path: PathBuf,
+    db: Option<Arc<crate::store::Db>>,
+    monitor_started: Arc<AtomicBool>,
+    tcp_check_interval_secs: u64,
 }
 
 impl NodeRegistry {
-    pub fn load(path: PathBuf) -> Self {
+    pub fn load_with_db(path: PathBuf, db: Option<Arc<crate::store::Db>>) -> Self {
         let mut inner = Inner::default();
-        if let Ok(data) = std::fs::read_to_string(&path) {
+        if let Some(db) = db.as_deref() {
+            let initialized = db.nodes_initialized().unwrap_or(false);
+            if initialized {
+                match db.load_nodes() {
+                    Ok(nodes) => inner.nodes = nodes,
+                    Err(error) => log::error!("cannot load nodes from sqlite: {error}"),
+                }
+            } else {
+                if let Ok(data) = std::fs::read_to_string(&path) {
+                    if let Ok(mut nodes) =
+                        serde_json::from_str::<FxHashMap<String, NodeRecord>>(&data)
+                    {
+                        for node in nodes.values_mut() {
+                            for cfg in node.routes.values_mut() {
+                                cfg.ensure_lb_state();
+                            }
+                        }
+                        inner.nodes = nodes;
+                    }
+                }
+                if let Err(error) = db.save_nodes(&inner.nodes) {
+                    log::error!("cannot migrate nodes to sqlite: {error}");
+                } else {
+                    let _ = db.mark_nodes_initialized();
+                    log::info!("migrated {} nodes into sqlite", inner.nodes.len());
+                }
+            }
+        } else if let Ok(data) = std::fs::read_to_string(&path) {
             if let Ok(mut nodes) = serde_json::from_str::<FxHashMap<String, NodeRecord>>(&data) {
                 for node in nodes.values_mut() {
                     for cfg in node.routes.values_mut() {
@@ -90,13 +134,97 @@ impl NodeRegistry {
                 inner.nodes = nodes;
             }
         }
-        Self {
+        let tcp_check_interval_secs = std::env::var("NODE_TCP_CHECK_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15)
+            .max(2);
+        let registry = Self {
             inner: Arc::new(Mutex::new(inner)),
             path,
+            db,
+            monitor_started: Arc::new(AtomicBool::new(false)),
+            tcp_check_interval_secs,
+        };
+        registry.start_tcp_monitor();
+        registry
+    }
+
+    /// Probe every enabled node's WireGuard listener. This is deliberately a
+    /// TCP check, not a route-pull heartbeat: a node whose sync timer is stuck
+    /// should still show offline if its listener is unreachable, and a node
+    /// with a working listener should show online even before its next pull.
+    pub fn start_tcp_monitor(&self) {
+        if std::env::var("DISABLE_NODE_TCP_CHECK")
+            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if self.monitor_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let registry = self.clone();
+        std::thread::spawn(move || {
+            let interval = registry.tcp_check_interval_secs;
+            loop {
+                registry.check_tcp_peers();
+                std::thread::sleep(Duration::from_secs(interval));
+            }
+        });
+    }
+
+    fn check_tcp_peers(&self) {
+        let peers: Vec<(String, String, u16)> = {
+            let Ok(inner) = self.inner.lock() else {
+                return;
+            };
+            inner
+                .nodes
+                .values()
+                .filter(|node| node.enabled && !node.wg_ip.is_empty() && node.port != 0)
+                .map(|node| (node.id.clone(), node.wg_ip.clone(), node.port))
+                .collect()
+        };
+        if peers.is_empty() {
+            return;
+        }
+        let timeout = std::env::var("NODE_TCP_CHECK_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1500)
+            .clamp(50, 10_000);
+        let timeout = Duration::from_millis(timeout);
+        let results: Vec<(String, bool)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = peers
+                .into_iter()
+                .map(|(id, host, port)| {
+                    scope.spawn(move || (id, tcp_connect(&host, port, timeout)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_else(|_| (String::new(), false)))
+                .collect()
+        });
+        let now = now_unix();
+        if let Ok(mut inner) = self.inner.lock() {
+            for (id, ok) in results {
+                if let Some(runtime) = inner.runtime.get_mut(&id) {
+                    runtime.tcp_ok = ok;
+                    runtime.tcp_checked_unix = now;
+                }
+            }
         }
     }
 
     fn save_locked(&self, inner: &Inner) {
+        if let Some(db) = self.db.as_deref() {
+            if let Err(error) = db.save_nodes(&inner.nodes) {
+                log::error!("cannot save nodes to sqlite: {error}");
+            }
+            return;
+        }
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -119,7 +247,7 @@ impl NodeRegistry {
             .values()
             .map(|node| {
                 let rt = inner.runtime.get(&node.id).cloned().unwrap_or_default();
-                Self::view(node, Some(&rt), now)
+                self.view(node, Some(&rt), now)
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -171,12 +299,13 @@ impl NodeRegistry {
         inner.nodes.insert(id.clone(), record.clone());
         inner.runtime.insert(id.clone(), Runtime::default());
         self.save_locked(&inner);
-        let view = Self::view(&record, None, now_unix());
+        let view = self.view(&record, None, now_unix());
         Some((view, token))
     }
 
-    fn view(node: &NodeRecord, rt: Option<&Runtime>, now: u64) -> NodeView {
+    fn view(&self, node: &NodeRecord, rt: Option<&Runtime>, now: u64) -> NodeView {
         let rt = rt.cloned().unwrap_or_default();
+        let stale_after = self.tcp_check_interval_secs.saturating_mul(3).max(30);
         NodeView {
             id: node.id.clone(),
             name: node.name.clone(),
@@ -189,14 +318,22 @@ impl NodeRegistry {
             port: if rt.port == 0 { node.port } else { rt.port },
             enabled: node.enabled,
             online: node.enabled
-                && rt.last_seen_unix > 0
-                && now.saturating_sub(rt.last_seen_unix) <= ONLINE_WINDOW_SECS,
+                && rt.tcp_ok
+                && rt.tcp_checked_unix > 0
+                && now.saturating_sub(rt.tcp_checked_unix) <= stale_after,
+            tcp_ok: rt.tcp_ok,
+            tcp_checked_unix: rt.tcp_checked_unix,
             last_seen_unix: rt.last_seen_unix,
             hostname: rt.hostname,
             version: rt.version,
             routes_count: node.routes.len(),
             routes: node.routes.clone(),
             created_unix: node.created_unix,
+            wg_interface: String::new(),
+            wg_name: String::new(),
+            wg_connected: false,
+            wg_handshake_unix: 0,
+            wg_endpoint: String::new(),
         }
     }
 
@@ -219,7 +356,7 @@ impl NodeRegistry {
         node.host = host.to_string();
         node.wg_ip = wg_ip.to_string();
         node.port = port;
-        let view = Self::view(node, runtime.as_ref(), now_unix());
+        let view = self.view(node, runtime.as_ref(), now_unix());
         self.save_locked(&inner);
         Some(view)
     }
@@ -231,7 +368,7 @@ impl NodeRegistry {
         let runtime = inner.runtime.get(id).cloned();
         let node = inner.nodes.get_mut(id)?;
         node.token_hash = token_hash;
-        let view = Self::view(node, runtime.as_ref(), now_unix());
+        let view = self.view(node, runtime.as_ref(), now_unix());
         self.save_locked(&inner);
         Some((view, token))
     }
@@ -316,4 +453,26 @@ fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+fn tcp_connect(host: &str, port: u16, timeout: Duration) -> bool {
+    let Ok(addresses) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    addresses
+        .into_iter()
+        .any(|address| TcpStream::connect_timeout(&address, timeout).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn tcp_check_detects_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(tcp_connect("127.0.0.1", port, Duration::from_millis(500)));
+    }
 }

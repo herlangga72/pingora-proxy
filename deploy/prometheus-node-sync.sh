@@ -2,20 +2,33 @@
 # Render Prometheus file_sd targets from the node registry.
 set -euo pipefail
 
+DB_FILE="${DB_FILE:-/etc/pingora-proxy/pingora.db}"
 NODES_FILE="${NODES_FILE:-/etc/pingora-proxy/nodes.json}"
 OUT="${PROMETHEUS_NODES_FILE:-/etc/prometheus/pingora-nodes.json}"
 
-python3 - "$NODES_FILE" "$OUT" <<'PY'
+python3 - "$DB_FILE" "$NODES_FILE" "$OUT" <<'PY'
 import json
 import os
+import sqlite3
 import sys
 
-nodes_file, out_file = sys.argv[1], sys.argv[2]
-try:
-    with open(nodes_file, encoding="utf-8") as fh:
-        nodes = json.load(fh)
-except (FileNotFoundError, json.JSONDecodeError):
-    nodes = {}
+db_file, nodes_file, out_file = sys.argv[1], sys.argv[2], sys.argv[3]
+nodes = {}
+if os.path.exists(db_file):
+    try:
+        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+        for record, in conn.execute("SELECT record FROM nodes"):
+            node = json.loads(record)
+            nodes[node.get("id") or node.get("name")] = node
+        conn.close()
+    except (sqlite3.Error, json.JSONDecodeError):
+        nodes = {}
+if not nodes:
+    try:
+        with open(nodes_file, encoding="utf-8") as fh:
+            nodes = json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError):
+        nodes = {}
 
 groups = []
 for node in nodes.values():

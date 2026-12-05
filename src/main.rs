@@ -5,11 +5,16 @@ mod admin;
 mod cli;
 mod compress;
 mod config;
+mod docker;
 mod nginx_import;
+mod node_manage;
 mod nodes;
 mod obs;
 mod proxy;
+mod store;
 mod tasks;
+mod terminal;
+mod wireguard;
 
 use pingora::listeners::tls::TlsSettings;
 use pingora::prelude::*;

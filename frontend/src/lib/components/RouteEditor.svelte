@@ -81,6 +81,10 @@
 
       {#if section === 'serving'}
         <div class="section-title">Identity</div>
+        <label class="field">What is this route for?
+          <input bind:value={draft.description} placeholder="e.g. Home dashboard, Grafana, customer PDF API" class="inp" />
+          <span class="help">Short human note stored with the route. It appears in the route list so you can tell services apart months later.</span>
+        </label>
         <div class="grid2">
           <label class="field">Host
             <input bind:value={draft.host} placeholder="app.example.com" class="inp" />

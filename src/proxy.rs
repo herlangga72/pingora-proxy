@@ -317,6 +317,7 @@ pub struct BastionProxy {
     started_at: Instant,
     write_lock: Mutex<()>,
     routes_path: PathBuf,
+    db: Option<Arc<crate::store::Db>>,
     oauth: OAuthConfig,
     http_client: reqwest::Client,
     https_port: u16,
@@ -329,10 +330,11 @@ pub struct BastionProxy {
 
 impl BastionProxy {
     pub fn new(routes_path: PathBuf, https_port: u16) -> Self {
-        let routes = load_or_default_routes(&routes_path);
+        let db = crate::store::open_from_env();
+        let routes = load_or_default_routes(&routes_path, db.as_deref());
         let oauth = OAuthConfig::from_env();
         let users_path = PathBuf::from("/etc/pingora-proxy/users.json");
-        let users = load_or_default_users(&users_path, &oauth.allowed_emails);
+        let users = load_or_default_users(&users_path, &oauth.allowed_emails, db.as_deref());
         let nodes_path = std::env::var("NODES_FILE")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/etc/pingora-proxy/nodes.json"));
@@ -354,13 +356,14 @@ impl BastionProxy {
             started_at: Instant::now(),
             write_lock: Mutex::new(()),
             routes_path,
+            db: db.clone(),
             oauth,
             http_client: reqwest::Client::new(),
             https_port,
             trust_forwarded_proto: std::env::var("TRUST_FORWARDED_PROTO")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
-            nodes: NodeRegistry::load(nodes_path),
+            nodes: NodeRegistry::load_with_db(nodes_path, db),
             conn_log: ConnectionLogger::from_env(),
             strip_headers,
             log_bodies: std::env::var("CONNECTION_LOG_BODIES")
@@ -390,6 +393,16 @@ impl BastionProxy {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .map(|v| v == format!("Bearer {expected}"))
+            .unwrap_or(false)
+    }
+
+    fn management_allowed(&self, session: &Session) -> bool {
+        let expected =
+            std::env::var("CONTROL_WG_IP").unwrap_or_else(|_| "10.8.0.1".to_string());
+        session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.ip().to_string() == expected)
             .unwrap_or(false)
     }
 
@@ -454,6 +467,17 @@ impl ProxyHttp for BastionProxy {
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         self.active_conns.fetch_add(1, Ordering::Relaxed);
         self.total_reqs.fetch_add(1, Ordering::Relaxed);
+        if session
+            .req_header()
+            .uri
+            .path()
+            .starts_with("/node-api/manage/")
+        {
+            if !self.management_allowed(session) {
+                return send_response(session, 403, "text/plain", b"Forbidden".to_vec(), &[]).await;
+            }
+            return crate::node_manage::handle_local(session).await;
+        }
         if session.req_header().uri.path() == "/metrics" {
             if !self.metrics_allowed(session) {
                 return send_response(session, 404, "text/plain", b"Not Found".to_vec(), &[]).await;
@@ -642,6 +666,7 @@ impl ProxyHttp for BastionProxy {
                 self.started_at.elapsed().as_secs(),
                 &self.write_lock,
                 &self.routes_path,
+                self.db.as_deref(),
                 &self.oauth,
                 &self.http_client,
                 &self.nodes,
@@ -756,6 +781,7 @@ impl ProxyHttp for BastionProxy {
             // Lock protocol on first connection: probe h2 (if TLS) else lock h1
             let routes = Arc::clone(&self.routes);
             let routes_path = self.routes_path.clone();
+            let db = self.db.clone();
             let host_key = host_no_port.to_string();
             let is_tls = cfg.tls;
             let addr = cfg.addr.clone();
@@ -769,9 +795,7 @@ impl ProxyHttp for BastionProxy {
                 if let Some(entry) = next.get_mut(&host_key) {
                     if entry.protocol == "auto" {
                         entry.protocol = chosen.to_string();
-                        if let Ok(json) = serde_json::to_string_pretty(&next) {
-                            let _ = std::fs::write(&routes_path, json);
-                        }
+                        crate::store::persist_routes(db.as_deref(), &routes_path, &next);
                         routes.store(Arc::new(next));
                     }
                 }
@@ -985,6 +1009,11 @@ impl ProxyHttp for BastionProxy {
             }
         }
         if let Some(trace) = ctx.trace.take() {
+            // Terminal polling is intentionally high frequency and would
+            // otherwise dominate the private request log.
+            if trace.uri.contains("/terminal/output") {
+                return;
+            }
             let status = if status == 0 { trace.status } else { status };
             let duration_ms = trace.start.elapsed().as_millis() as u64;
             let body_hash = if ctx.body_sample.is_empty() {

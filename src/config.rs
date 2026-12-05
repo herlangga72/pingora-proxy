@@ -81,7 +81,28 @@ impl OAuthConfig {
     }
 }
 
-pub fn load_or_default_users(path: &PathBuf, env_allowed: &FxHashSet<String>) -> FxHashSet<String> {
+pub fn load_or_default_users(
+    path: &PathBuf,
+    env_allowed: &FxHashSet<String>,
+    db: Option<&crate::store::Db>,
+) -> FxHashSet<String> {
+    if let Some(db) = db {
+        match db.users_initialized() {
+            Ok(true) => return db.load_users().unwrap_or_else(|_| env_allowed.clone()),
+            Ok(false) => {}
+            Err(error) => log::error!("cannot read users state: {error}"),
+        }
+        let legacy = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|data| serde_json::from_str::<FxHashSet<String>>(&data).ok())
+            .filter(|set| !set.is_empty());
+        let set = legacy.unwrap_or_else(|| env_allowed.clone());
+        if let Err(error) = db.save_users(&set) {
+            log::error!("cannot save users to sqlite: {error}");
+        }
+        let _ = db.mark_users_initialized();
+        return set;
+    }
     if let Ok(data) = std::fs::read_to_string(path) {
         if let Ok(set) = serde_json::from_str::<FxHashSet<String>>(&data) {
             if !set.is_empty() {
@@ -135,6 +156,8 @@ impl LbState {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct UpstreamConfig {
+    #[serde(default)]
+    pub description: String,
     pub addr: String,
     #[serde(default)]
     pub backends: Vec<String>,
@@ -209,6 +232,7 @@ impl UpstreamConfig {
     pub fn plain(addr: &str) -> Self {
         let is_wg = addr.starts_with("10.8.");
         Self {
+            description: String::new(),
             addr: addr.to_string(),
             backends: Vec::new(),
             lb_mode: LoadBalanceMode::default(),
@@ -268,7 +292,37 @@ pub struct RouteEntry {
     pub upstream: UpstreamConfig,
 }
 
-pub fn load_or_default_routes(path: &PathBuf) -> FxHashMap<String, UpstreamConfig> {
+pub fn load_or_default_routes(
+    path: &PathBuf,
+    db: Option<&crate::store::Db>,
+) -> FxHashMap<String, UpstreamConfig> {
+    if let Some(db) = db {
+        match db.routes_initialized() {
+            Ok(true) => return db.load_routes().unwrap_or_default(),
+            Ok(false) => {}
+            Err(error) => log::error!("cannot read routes state: {error}"),
+        }
+        let legacy = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|data| serde_json::from_str::<FxHashMap<String, UpstreamConfig>>(&data).ok());
+        let mut routes = match legacy {
+            Some(mut map) => {
+                for cfg in map.values_mut() {
+                    cfg.ensure_lb_state();
+                }
+                map
+            }
+            None => default_routes(),
+        };
+        for cfg in routes.values_mut() {
+            cfg.ensure_lb_state();
+        }
+        if let Err(error) = db.save_routes(&routes) {
+            log::error!("cannot save routes to sqlite: {error}");
+        }
+        let _ = db.mark_routes_initialized();
+        return routes;
+    }
     if let Ok(data) = std::fs::read_to_string(path) {
         if let Ok(mut map) = serde_json::from_str::<FxHashMap<String, UpstreamConfig>>(&data) {
             for cfg in map.values_mut() {
@@ -277,6 +331,17 @@ pub fn load_or_default_routes(path: &PathBuf) -> FxHashMap<String, UpstreamConfi
             return map;
         }
     }
+    let routes = default_routes();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&routes) {
+        let _ = std::fs::write(path, json);
+    }
+    routes
+}
+
+fn default_routes() -> FxHashMap<String, UpstreamConfig> {
     let mut routes = FxHashMap::default();
     let defaults = [
         ("server.example.com", "127.0.0.1:9090"),
@@ -303,12 +368,6 @@ pub fn load_or_default_routes(path: &PathBuf) -> FxHashMap<String, UpstreamConfi
         let mut cfg = UpstreamConfig::plain(v);
         cfg.ensure_lb_state();
         routes.insert(k.to_string(), cfg);
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&routes) {
-        let _ = std::fs::write(path, json);
     }
     routes
 }
