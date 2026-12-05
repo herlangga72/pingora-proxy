@@ -107,6 +107,10 @@ jobs:
       - name: Install Rust target
         run: rustup target add ${{ matrix.target }}
 
+      - name: Short commit
+        id: short-sha
+        run: echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
       - name: Install cross
         if: matrix.cross
         run: cargo install cross --locked
@@ -130,15 +134,15 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/pingora-proxy" \
-            "dist/pingora-proxy-linux-${{ matrix.name }}"
+            "dist/pingora-proxy-linux-${{ matrix.name }}-${{ steps.short-sha.outputs.sha }}"
           cd dist
-          sha256sum "pingora-proxy-linux-${{ matrix.name }}" \
-            > "pingora-proxy-linux-${{ matrix.name }}.sha256"
+          sha256sum "pingora-proxy-linux-${{ matrix.name }}-${{ steps.short-sha.outputs.sha }}" \
+            > "pingora-proxy-linux-${{ matrix.name }}-${{ steps.short-sha.outputs.sha }}.sha256"
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: pingora-proxy-linux-${{ matrix.name }}
+          name: pingora-proxy-linux-${{ matrix.name }}-${{ steps.short-sha.outputs.sha }}
           path: dist/*
           if-no-files-found: error
 
@@ -150,6 +154,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Short commit
+        id: short-sha
+        run: echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -159,5 +167,6 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
+          name: PingoraOS ${{ inputs.tag || github.ref_name }} (${{ steps.short-sha.outputs.sha }})
           files: artifacts/*
           generate_release_notes: true
