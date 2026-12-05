@@ -20,6 +20,12 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Arc<Self>, String> {
+        #[cfg(unix)]
+        unsafe {
+            // SQLite creates -wal and -shm with the process umask. Keep the
+            // whole store private even if the service manager's umask is 022.
+            libc::umask(0o077);
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -56,7 +62,16 @@ impl Db {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            for candidate in [
+                path.to_path_buf(),
+                PathBuf::from(format!("{}-wal", path.display())),
+                PathBuf::from(format!("{}-shm", path.display())),
+            ] {
+                if candidate.exists() {
+                    let _ =
+                        std::fs::set_permissions(candidate, std::fs::Permissions::from_mode(0o600));
+                }
+            }
         }
         Ok(Arc::new(Self {
             conn: Mutex::new(conn),
