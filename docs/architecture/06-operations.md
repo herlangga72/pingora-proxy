@@ -146,10 +146,10 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://node.example.com/
 
 ### Add a route field
 
-1. Add the field to `UpstreamConfig` in `src/config.rs` with a serde default.
+1. Add the field to `UpstreamConfig` in `src/core/config.rs` with a serde default.
 2. Use it in `proxy.rs` at the correct lifecycle point.
 3. Add it to `blankRouteDraft()` and `draftFromRoute()` in
-   `frontend/src/lib/routes.js`.
+   `frontend/src/lib/features/routes/routes.ts`.
 4. Add it to `buildUpstream()`.
 5. Add the input and help text in `RouteEditor.svelte`.
 6. Test the serialized JSON and the request behavior.
@@ -165,7 +165,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://node.example.com/
 
 ### Add a new node capability
 
-1. Extend `NodeRecord` or `NodeView` in `src/nodes.rs`.
+1. Extend `NodeRecord` or `NodeView` in `src/features/nodes/registry.rs`.
 2. Persist with `save_locked()` and keep token hashes only.
 3. Add a control-plane API branch in `admin.rs`.
 4. Add the field to `install-node.sh` and `node.env.example` if it is node

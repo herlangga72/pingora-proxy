@@ -1,4 +1,4 @@
-use crate::config::UpstreamConfig;
+use crate::core::config::UpstreamConfig;
 use rand::RngCore;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -105,13 +105,13 @@ struct Inner {
 pub struct NodeRegistry {
     inner: Arc<Mutex<Inner>>,
     path: PathBuf,
-    db: Option<Arc<crate::store::Db>>,
+    db: Option<Arc<crate::core::store::Db>>,
     monitor_started: Arc<AtomicBool>,
     tcp_check_interval_secs: u64,
 }
 
 impl NodeRegistry {
-    pub fn load_with_db(path: PathBuf, db: Option<Arc<crate::store::Db>>) -> Self {
+    pub fn load_with_db(path: PathBuf, db: Option<Arc<crate::core::store::Db>>) -> Self {
         let mut inner = Inner::default();
         if let Some(db) = db.as_deref() {
             let initialized = db.nodes_initialized().unwrap_or(false);

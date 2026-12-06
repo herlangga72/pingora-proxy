@@ -92,7 +92,7 @@ restart when it changes.
 
 ### 4.3 `UpstreamConfig`
 
-`src/config.rs` defines the route schema. Every field is serialized into the
+`src/core/config.rs` defines the route schema. Every field is serialized into the
 route store. Fields marked `skip` are runtime-only.
 
 | Field | Type | Effect |
@@ -148,7 +148,7 @@ the next request.
 
 ### 4.5 Node records
 
-`src/nodes.rs` defines `NodeRecord`:
+`src/features/nodes/registry.rs` defines `NodeRecord`:
 
 | Field | Meaning |
 |---|---|
@@ -182,7 +182,7 @@ Restarting the control plane clears runtime check data until the first probe.
 
 ## 5. Request lifecycle
 
-The core is `impl ProxyHttp for BastionProxy` in `src/proxy.rs`.
+The core is `impl ProxyHttp for BastionProxy` in `src/features/proxy/service.rs`.
 
 ```mermaid
 sequenceDiagram

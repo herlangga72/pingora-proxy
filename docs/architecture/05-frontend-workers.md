@@ -24,8 +24,8 @@ binary. There is no separate frontend server in production.
 
 ```text
 frontend/src/routes/+page.svelte
-├── lib/components/Sidebar.svelte
-├── lib/components/Topbar.svelte
+├── lib/shared/Sidebar.svelte
+├── lib/shared/Topbar.svelte
 └── active tab
     ├── RoutesTab.svelte
     │   └── RouteEditor.svelte
@@ -73,10 +73,10 @@ Each tab owns its own form state and API calls. Child reassignment of a
    - Headers
 
 Switching mode does not discard the other mode's values. The save step filters
-the draft through `src/lib/routes.js`, so a static save clears proxy-only fields
+the draft through `src/lib/features/routes/routes.ts`, so a static save clears proxy-only fields
 and a proxy save clears `static_root`.
 
-`src/lib/routes.js` owns:
+`src/lib/features/routes/routes.ts` owns:
 
 - `blankRouteDraft()`;
 - `description` (human purpose stored with the route);

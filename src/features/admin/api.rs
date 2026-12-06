@@ -1,7 +1,8 @@
-use crate::config::{CertEntry, OAuthConfig, RouteEntry, UpstreamConfig, UpstreamStatus};
-use crate::nodes::{NodeMeta, NodeRegistry, NodeView};
-use crate::obs::search_connections;
-use crate::{docker, enroll, node_manage, ssh, terminal, wireguard};
+use crate::core::config::{CertEntry, OAuthConfig, RouteEntry, UpstreamConfig, UpstreamStatus};
+use crate::features::nodes::registry::{NodeMeta, NodeRegistry, NodeView};
+use crate::features::proxy::obs::search_connections;
+use crate::features::nodes::{enroll, manage as node_manage, ssh};
+use crate::features::{docker, terminal, wireguard};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
@@ -50,7 +51,7 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     })
 }
 
-fn load_certs(db: Option<&crate::store::Db>) -> Vec<CertEntry> {
+fn load_certs(db: Option<&crate::core::store::Db>) -> Vec<CertEntry> {
     if let Some(db) = db {
         if !db.certs_initialized().unwrap_or(false) {
             let legacy: Vec<CertEntry> = std::fs::read_to_string("/etc/pingora-proxy/certs.json")
@@ -140,7 +141,7 @@ pub async fn handle_admin(
     uptime_secs: u64,
     write_lock: &Mutex<()>,
     routes_path: &PathBuf,
-    db: Option<&crate::store::Db>,
+    db: Option<&crate::core::store::Db>,
     oauth: &OAuthConfig,
     http_client: &reqwest::Client,
     nodes: &NodeRegistry,
@@ -611,7 +612,7 @@ pub async fn handle_admin(
                 let _lock = write_lock.lock().await;
                 let mut next = (**users.load()).clone();
                 next.insert(email);
-                crate::store::persist_users(
+                crate::core::store::persist_users(
                     db,
                     std::path::Path::new("/etc/pingora-proxy/users.json"),
                     &next,
@@ -637,7 +638,7 @@ pub async fn handle_admin(
             let _lock = write_lock.lock().await;
             let mut next = (**users.load()).clone();
             next.remove(&email);
-            crate::store::persist_users(
+            crate::core::store::persist_users(
                 db,
                 std::path::Path::new("/etc/pingora-proxy/users.json"),
                 &next,
@@ -794,7 +795,7 @@ pub async fn handle_admin(
                 next.insert(host.to_string(), cfg);
                 routes.store(Arc::new(next));
             }
-            crate::store::persist_routes(db, routes_path, &routes.load());
+            crate::core::store::persist_routes(db, routes_path, &routes.load());
         }
         let install = install_command(&oauth.admin_host, &token, &view);
         let resp = serde_json::json!({
@@ -874,7 +875,7 @@ pub async fn handle_admin(
                 next.insert(host.to_string(), cfg);
             }
             routes.store(Arc::new(next));
-            crate::store::persist_routes(db, routes_path, &routes.load());
+            crate::core::store::persist_routes(db, routes_path, &routes.load());
         }
         let resp = serde_json::json!({ "node": view });
         return send_response(session, 200, "application/json", resp.to_string(), &[]).await;
@@ -971,7 +972,7 @@ pub async fn handle_admin(
                 let mut next = (**routes.load()).clone();
                 next.remove(&node.host);
                 routes.store(Arc::new(next));
-                crate::store::persist_routes(db, routes_path, &routes.load());
+                crate::core::store::persist_routes(db, routes_path, &routes.load());
             }
             return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
         }
@@ -991,7 +992,7 @@ pub async fn handle_admin(
                 next.insert(entry.host.trim().to_string(), entry.upstream);
                 routes.store(Arc::new(next));
             }
-            crate::store::persist_routes(db, routes_path, &routes.load());
+            crate::core::store::persist_routes(db, routes_path, &routes.load());
             return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
         }
         return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
@@ -1009,7 +1010,7 @@ pub async fn handle_admin(
                     next.remove(host);
                     routes.store(Arc::new(next));
                 }
-                crate::store::persist_routes(db, routes_path, &routes.load());
+                crate::core::store::persist_routes(db, routes_path, &routes.load());
                 return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
                     .await;
             }
@@ -1168,7 +1169,7 @@ pub async fn handle_admin(
                 let mut certs: Vec<CertEntry> = load_certs(db);
                 certs.retain(|c| c.pattern != entry.pattern);
                 certs.push(entry);
-                crate::store::persist_certs(
+                crate::core::store::persist_certs(
                     db,
                     std::path::Path::new("/etc/pingora-proxy/certs.json"),
                     &certs,
@@ -1194,7 +1195,7 @@ pub async fn handle_admin(
             let mut certs: Vec<CertEntry> = load_certs(db);
             certs.retain(|c| c.pattern != entry.pattern);
             certs.push(entry);
-            crate::store::persist_certs(
+            crate::core::store::persist_certs(
                 db,
                 std::path::Path::new("/etc/pingora-proxy/certs.json"),
                 &certs,
@@ -1212,7 +1213,7 @@ pub async fn handle_admin(
             if let Some(pattern) = val["pattern"].as_str() {
                 let mut certs: Vec<CertEntry> = load_certs(db);
                 certs.retain(|c| c.pattern != pattern);
-                crate::store::persist_certs(
+                crate::core::store::persist_certs(
                     db,
                     std::path::Path::new("/etc/pingora-proxy/certs.json"),
                     &certs,

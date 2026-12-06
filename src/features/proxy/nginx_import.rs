@@ -1,4 +1,4 @@
-use crate::config::{LoadBalanceMode, UpstreamConfig};
+use crate::core::config::{LoadBalanceMode, UpstreamConfig};
 use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet};
 use std::fs;

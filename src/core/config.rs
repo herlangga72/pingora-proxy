@@ -84,7 +84,7 @@ impl OAuthConfig {
 pub fn load_or_default_users(
     path: &PathBuf,
     env_allowed: &FxHashSet<String>,
-    db: Option<&crate::store::Db>,
+    db: Option<&crate::core::store::Db>,
 ) -> FxHashSet<String> {
     if let Some(db) = db {
         match db.users_initialized() {
@@ -294,7 +294,7 @@ pub struct RouteEntry {
 
 pub fn load_or_default_routes(
     path: &PathBuf,
-    db: Option<&crate::store::Db>,
+    db: Option<&crate::core::store::Db>,
 ) -> FxHashMap<String, UpstreamConfig> {
     if let Some(db) = db {
         match db.routes_initialized() {

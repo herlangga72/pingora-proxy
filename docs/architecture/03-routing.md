@@ -76,7 +76,7 @@ full file.
 
 ## 8. Compression
 
-`src/compress.rs` implements four encodings:
+`src/features/proxy/compress.rs` implements four encodings:
 
 | Header value | Encoder | Default level |
 |---|---|---|

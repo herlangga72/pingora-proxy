@@ -1,6 +1,6 @@
 <script>
   import RouteEditor from './RouteEditor.svelte';
-  import { blankRouteDraft, buildUpstream, draftFromRoute, routeMode, validateDraft } from '../routes.js';
+  import { blankRouteDraft, buildUpstream, draftFromRoute, routeMode, validateDraft } from './routes';
 
   let { routes = $bindable({}), upstreams = {}, toast = () => {} } = $props();
 

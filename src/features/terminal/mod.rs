@@ -72,7 +72,7 @@ impl TerminalManager {
 
     pub fn create_ssh(
         &self,
-        target: &crate::ssh::Target,
+        target: &crate::features::nodes::ssh::Target,
         cols: u16,
         rows: u16,
     ) -> Result<String, String> {

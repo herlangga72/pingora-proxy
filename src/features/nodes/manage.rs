@@ -1,7 +1,7 @@
-use crate::admin::{read_admin_body, send_response};
-use crate::nodes::NodeRegistry;
-use crate::ssh::Target;
-use crate::{docker, terminal, wireguard};
+use crate::features::admin::api::{read_admin_body, send_response};
+use crate::features::nodes::registry::NodeRegistry;
+use crate::features::nodes::ssh::Target;
+use crate::features::{docker, terminal, wireguard};
 use pingora::prelude::*;
 use pingora::proxy::Session;
 use std::time::Duration;

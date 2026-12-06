@@ -189,8 +189,8 @@ src/
 
 frontend/src/
 ├── routes/+page.svelte        UI shell and tab switching
-├── lib/routes.js              route drafts, validation, serialization
-└── lib/components/            Sidebar, tabs, editors, terminal, Docker, WG
+├── lib/features/routes/routes.ts              route drafts, validation, serialization
+└── lib/features/            Sidebar, tabs, editors, terminal, Docker, WG
 
 deploy/
 ├── build-bundle.sh            optional node agent bundle

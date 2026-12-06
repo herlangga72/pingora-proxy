@@ -11,7 +11,7 @@ const BIN_PATH: &str = "/usr/local/bin/pingora-proxy";
 const SERVICE_PATH: &str = "/etc/systemd/system/pingora-proxy.service";
 const SYSCTL_PATH: &str = "/etc/sysctl.d/99-pingora.conf";
 
-const SYSCTL_CONF: &str = include_str!("../deploy/99-pingora.conf");
+const SYSCTL_CONF: &str = include_str!("../../../deploy/99-pingora.conf");
 
 fn load_existing_env() -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -164,7 +164,7 @@ pub fn run_tui_setup() {
     let key_path = existing.get("TLS_KEY").cloned().unwrap_or(default_key);
 
     if cert_mode == 1 {
-        let mut certs: Vec<crate::config::CertEntry> = Vec::new();
+        let mut certs: Vec<crate::core::config::CertEntry> = Vec::new();
         loop {
             let pattern: String = Input::with_theme(&theme)
                 .with_prompt(
@@ -187,7 +187,7 @@ pub fn run_tui_setup() {
                 .default(format!("/etc/letsencrypt/live/{}/privkey.pem", clean))
                 .interact_text()
                 .unwrap();
-            certs.push(crate::config::CertEntry {
+            certs.push(crate::core::config::CertEntry {
                 pattern: pattern.trim().to_string(),
                 cert_path: c_path,
                 key_path: k_path,
@@ -309,9 +309,9 @@ pub fn run_tui_setup() {
     println!("Saved config -> {}", ENV_FILE);
 
     // 2b. Optionally import routes from existing Nginx configuration
-    let nginx_dump = crate::nginx_import::try_nginx_dump();
+    let nginx_dump = crate::features::proxy::nginx_import::try_nginx_dump();
     let nginx_files = if nginx_dump.is_none() {
-        crate::nginx_import::discover_nginx_files()
+        crate::features::proxy::nginx_import::discover_nginx_files()
     } else {
         Vec::new()
     };
@@ -329,9 +329,9 @@ pub fn run_tui_setup() {
             .unwrap()
         {
             let imported = if let Some(ref dump) = nginx_dump {
-                crate::nginx_import::parse_nginx_dump(dump)
+                crate::features::proxy::nginx_import::parse_nginx_dump(dump)
             } else {
-                crate::nginx_import::parse_nginx_files(&nginx_files)
+                crate::features::proxy::nginx_import::parse_nginx_files(&nginx_files)
             };
             if imported.is_empty() {
                 println!("  No proxy_pass routes found in Nginx configs.");
@@ -339,7 +339,7 @@ pub fn run_tui_setup() {
                 let routes_path = Path::new(&routes_file);
                 let mut existing_routes: rustc_hash::FxHashMap<
                     String,
-                    crate::config::UpstreamConfig,
+                    crate::core::config::UpstreamConfig,
                 > = fs::read_to_string(routes_path)
                     .ok()
                     .and_then(|s| serde_json::from_str(&s).ok())

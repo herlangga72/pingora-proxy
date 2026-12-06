@@ -1,4 +1,4 @@
-use crate::ssh::Target;
+use crate::features::nodes::ssh::Target;
 use serde_json::{json, Value};
 use std::process::Command;
 

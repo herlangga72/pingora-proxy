@@ -1,22 +1,8 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-mod admin;
-mod cli;
-mod compress;
-mod config;
-mod docker;
-mod enroll;
-mod nginx_import;
-mod node_manage;
-mod nodes;
-mod obs;
-mod proxy;
-mod ssh;
-mod store;
-mod tasks;
-mod terminal;
-mod wireguard;
+mod core;
+mod features;
 
 use pingora::listeners::tls::TlsSettings;
 use pingora::prelude::*;
@@ -26,7 +12,7 @@ use std::path::PathBuf;
 fn main() {
     if let Some(arg) = std::env::args().nth(1) {
         if matches!(arg.as_str(), "install" | "setup" | "configure") {
-            cli::run_tui_setup();
+            features::admin::cli::run_tui_setup();
             return;
         }
     }
@@ -36,8 +22,8 @@ fn main() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
 
-    tasks::spawn_clickhouse_stream_proxy();
-    tasks::spawn_cert_renewal_watcher();
+    features::proxy::tasks::spawn_clickhouse_stream_proxy();
+    features::proxy::tasks::spawn_cert_renewal_watcher();
 
     let routes_path = std::env::var("ROUTES_FILE")
         .map(PathBuf::from)
@@ -78,7 +64,7 @@ fn main() {
 
     let mut svc = http_proxy_service(
         &my_server.configuration,
-        proxy::BastionProxy::new(routes_path, https_port),
+        features::proxy::service::BastionProxy::new(routes_path, https_port),
     );
     if !listen_http.is_empty() {
         svc.add_tcp(&listen_http);

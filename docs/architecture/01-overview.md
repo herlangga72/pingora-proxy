@@ -49,8 +49,8 @@ The short version:
 │   └── nginx_import.rs        Best-effort Nginx route importer
 ├── frontend/
 │   ├── src/routes/+page.svelte        UI shell and tab switching
-│   ├── src/lib/routes.js              Route draft, validation, serialization
-│   ├── src/lib/components/            Sidebar, topbar, tabs, editors
+│   ├── src/lib/features/routes/routes.ts              Route draft, validation, serialization
+│   ├── src/lib/features/            Sidebar, topbar, tabs, editors
 │   ├── src/app.css                    Tailwind component classes
 │   ├── src/app.html                   HTML shell
 │   ├── svelte.config.js               adapter-static configuration

@@ -8,7 +8,7 @@ This part covers OAuth, the admin APIs, the node registry, and observability.
 
 ## 9. Admin plane
 
-`src/admin.rs` handles every request whose `Host` equals `ADMIN_HOST`.
+`src/features/admin/api.rs` handles every request whose `Host` equals `ADMIN_HOST`.
 
 ### 9.1 Authentication flow
 

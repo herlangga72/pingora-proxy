@@ -1,11 +1,11 @@
-use crate::admin::{handle_admin, send_response};
-use crate::compress::{self, Encoder};
-use crate::config::{
+use crate::features::admin::api::{handle_admin, send_response};
+use crate::features::proxy::compress::{self, Encoder};
+use crate::core::config::{
     load_or_default_routes, load_or_default_users, LbState, LoadBalanceMode, OAuthConfig,
     UpstreamConfig, UpstreamStatus,
 };
-use crate::nodes::NodeRegistry;
-use crate::obs::{unix_secs, ConnectionLogger};
+use crate::features::nodes::registry::NodeRegistry;
+use crate::features::proxy::obs::{unix_secs, ConnectionLogger};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -317,7 +317,7 @@ pub struct BastionProxy {
     started_at: Instant,
     write_lock: Mutex<()>,
     routes_path: PathBuf,
-    db: Option<Arc<crate::store::Db>>,
+    db: Option<Arc<crate::core::store::Db>>,
     oauth: OAuthConfig,
     http_client: reqwest::Client,
     https_port: u16,
@@ -330,7 +330,7 @@ pub struct BastionProxy {
 
 impl BastionProxy {
     pub fn new(routes_path: PathBuf, https_port: u16) -> Self {
-        let db = crate::store::open_from_env();
+        let db = crate::core::store::open_from_env();
         let routes = load_or_default_routes(&routes_path, db.as_deref());
         let oauth = OAuthConfig::from_env();
         let users_path = PathBuf::from("/etc/pingora-proxy/users.json");
@@ -476,7 +476,7 @@ impl ProxyHttp for BastionProxy {
             if !self.management_allowed(session) {
                 return send_response(session, 403, "text/plain", b"Forbidden".to_vec(), &[]).await;
             }
-            return crate::node_manage::handle_local(session).await;
+            return crate::features::nodes::manage::handle_local(session).await;
         }
         if session.req_header().uri.path() == "/metrics" {
             if !self.metrics_allowed(session) {
@@ -795,7 +795,7 @@ impl ProxyHttp for BastionProxy {
                 if let Some(entry) = next.get_mut(&host_key) {
                     if entry.protocol == "auto" {
                         entry.protocol = chosen.to_string();
-                        crate::store::persist_routes(db.as_deref(), &routes_path, &next);
+                        crate::core::store::persist_routes(db.as_deref(), &routes_path, &next);
                         routes.store(Arc::new(next));
                     }
                 }

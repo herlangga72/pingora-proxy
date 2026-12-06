@@ -5,8 +5,8 @@
 //! store keeps every table in one transactional database with WAL enabled, and
 //! imports the legacy JSON files exactly once.
 
-use crate::config::{CertEntry, UpstreamConfig};
-use crate::nodes::NodeRecord;
+use crate::core::config::{CertEntry, UpstreamConfig};
+use crate::features::nodes::registry::NodeRecord;
 use rusqlite::{params, Connection, OptionalExtension};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};

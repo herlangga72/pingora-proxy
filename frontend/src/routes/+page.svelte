@@ -1,29 +1,11 @@
 <script>
   import { onMount } from 'svelte';
   import '../app.css';
-  import Sidebar from '$lib/components/Sidebar.svelte';
-  import Topbar from '$lib/components/Topbar.svelte';
-  import RoutesTab from '$lib/components/RoutesTab.svelte';
-  import CertsTab from '$lib/components/CertsTab.svelte';
-  import NodesTab from '$lib/components/NodesTab.svelte';
-  import WireGuardTab from '$lib/components/WireGuardTab.svelte';
-  import DockerTab from '$lib/components/DockerTab.svelte';
-  import TerminalTab from '$lib/components/TerminalTab.svelte';
-  import UsersTab from '$lib/components/UsersTab.svelte';
-  import SystemTab from '$lib/components/SystemTab.svelte';
+  import Sidebar from '$lib/shared/Sidebar.svelte';
+  import Topbar from '$lib/shared/Topbar.svelte';
+  import { features, getFeature } from '$lib/features/index';
 
-  const titles = {
-    routes: 'Routing & Upstreams',
-    certs: 'TLS Certificates',
-    nodes: 'Edge Nodes',
-    wireguard: 'WireGuard Mesh',
-    docker: 'Docker Containers',
-    terminal: 'Server Terminal',
-    users: 'Access Control',
-    system: 'System Status'
-  };
-
-  let activeTab = $state('routes');
+  let activeTab = $state(features[0]?.id ?? 'routes');
   let routes = $state({});
   let certs = $state([]);
   let users = $state([]);
@@ -41,11 +23,28 @@
   });
   let toastMsg = $state('');
 
-  let title = $derived(titles[activeTab] || 'PingoraOS');
+  let activeFeature = $derived(getFeature(activeTab));
+  let ActiveComponent = $derived(activeFeature?.component);
+  let title = $derived(activeFeature?.title || 'PingoraOS');
   let upstreams = $derived(stats.upstreams || {});
   let unregisteredPeers = $derived(
     wgPeers.filter((peer) => !nodes.some((node) => node.wg_ip === peer.wg_ip))
   );
+
+  let ctx = $derived({
+    routes,
+    certs,
+    users,
+    nodes,
+    wgPeers,
+    unregisteredPeers,
+    dockerTarget,
+    terminalTarget,
+    stats,
+    upstreams,
+    toast,
+    openNodeTool
+  });
 
   function toast(msg) {
     toastMsg = msg;
@@ -106,10 +105,8 @@
 <div class="shell">
   <Sidebar
     {activeTab}
-    routesCount={Object.keys(routes).length}
-    certsCount={certs.length}
-    nodesCount={nodes.length}
-    usersCount={users.length}
+    {features}
+    {ctx}
     heapMb={stats.heapMb}
     onSelect={selectTab}
   />
@@ -118,22 +115,8 @@
     <Topbar {title} {toastMsg} />
 
     <main class="main">
-      {#if activeTab === 'routes'}
-        <RoutesTab bind:routes {upstreams} {toast} />
-      {:else if activeTab === 'certs'}
-        <CertsTab bind:certs {toast} />
-      {:else if activeTab === 'nodes'}
-        <NodesTab bind:nodes {toast} onOpenTool={openNodeTool} />
-      {:else if activeTab === 'wireguard'}
-        <WireGuardTab {toast} />
-      {:else if activeTab === 'docker'}
-        <DockerTab {toast} {nodes} wgPeers={unregisteredPeers} initialTarget={dockerTarget} />
-      {:else if activeTab === 'terminal'}
-        <TerminalTab {nodes} wgPeers={unregisteredPeers} initialTarget={terminalTarget} />
-      {:else if activeTab === 'users'}
-        <UsersTab bind:users {toast} />
-      {:else}
-        <SystemTab bind:stats {toast} />
+      {#if ActiveComponent}
+        <ActiveComponent {...activeFeature.getProps(ctx)} />
       {/if}
     </main>
   </div>
