@@ -66,8 +66,16 @@ fn main() {
         &my_server.configuration,
         features::proxy::service::BastionProxy::new(routes_path, https_port),
     );
+    let tfo_backlog = std::env::var("TFO_BACKLOG")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1024);
     if !listen_http.is_empty() {
-        svc.add_tcp(&listen_http);
+        let mut sock_opts = pingora::listeners::TcpSocketOptions::default();
+        if tfo_backlog > 0 {
+            sock_opts.tcp_fastopen = Some(tfo_backlog);
+        }
+        svc.add_tcp_with_settings(&listen_http, sock_opts);
     }
 
     if tls_enabled {
@@ -79,6 +87,9 @@ fn main() {
         let mut tls_settings =
             TlsSettings::intermediate(&cert_path, &key_path).expect("load TLS cert/key");
         tls_settings.enable_h2();
+        // TFO on the TLS listener delays Pingora's TLS handshake because the
+        // ClientHello in the SYN is not consumed early. Keep TFO on the plain
+        // HTTP listener and on the upstream WireGuard leg instead.
         svc.add_tls_with_settings(&listen_https, None, tls_settings);
     }
 

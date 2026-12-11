@@ -22,6 +22,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::AsyncReadExt;
 
+fn tfo_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TFO_BACKLOG")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v > 0)
+            .unwrap_or(true)
+    })
+}
+
 fn next_rand(state: &AtomicU64) -> u64 {
     let mut x = state.load(Ordering::Relaxed);
     if x == 0 {
@@ -845,7 +856,7 @@ impl ProxyHttp for BastionProxy {
         peer.options.read_timeout = Some(Duration::from_millis(cfg.read_timeout_ms));
         peer.options.write_timeout = Some(Duration::from_millis(cfg.write_timeout_ms));
         peer.options.idle_timeout = Some(Duration::from_secs(cfg.idle_timeout_secs));
-        peer.options.tcp_fast_open = false;
+        peer.options.tcp_fast_open = cfg.wireguard && tfo_enabled();
         if cfg.tcp_keepalive || cfg.wireguard {
             let (idle, interval) = if cfg.wireguard {
                 (Duration::from_secs(15), Duration::from_secs(5))
