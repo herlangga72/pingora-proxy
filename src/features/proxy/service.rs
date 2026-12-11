@@ -86,6 +86,7 @@ pub struct ProxyCtx {
     trace: Option<TraceInfo>,
     body_sample: Vec<u8>,
     compressor: Option<Encoder>,
+    decoder: Option<compress::Decoder>,
 }
 
 struct TraceInfo {
@@ -718,6 +719,45 @@ impl ProxyHttp for BastionProxy {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<Option<Duration>> {
+        if ctx.decoder.is_some() {
+            let input = body.take().unwrap_or_default();
+            let decoded = ctx
+                .decoder
+                .as_mut()
+                .expect("decoder checked")
+                .decode(&input, end_of_stream);
+            let decoded = match decoded {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    log::error!("response decompression failed: {err}");
+                    ctx.decoder = None;
+                    ctx.compressor = None;
+                    return Err(Error::new_str("response decompression failed"));
+                }
+            };
+            if let Some(encoder) = ctx.compressor.as_mut() {
+                match encoder.encode(&decoded, end_of_stream) {
+                    Ok(out) => {
+                        if !out.is_empty() {
+                            *body = Some(Bytes::from(out));
+                        }
+                    }
+                    Err(err) => {
+                        log::error!("response recompression failed: {err}");
+                        ctx.decoder = None;
+                        ctx.compressor = None;
+                        return Err(Error::new_str("response recompression failed"));
+                    }
+                }
+            } else if !decoded.is_empty() {
+                *body = Some(Bytes::from(decoded));
+            }
+            if end_of_stream {
+                ctx.decoder = None;
+                ctx.compressor = None;
+            }
+            return Ok(None);
+        }
         let Some(encoder) = ctx.compressor.as_mut() else {
             return Ok(None);
         };
@@ -863,22 +903,12 @@ impl ProxyHttp for BastionProxy {
                     }
                 }
             }
-            // For WireGuard peers, ask for zstd first so the tunnel carries the
-            // best encoding the client can still decode. Explicit request
-            // headers below can override this.
+            // WireGuard peers sit behind the zstd compression proxy, so force
+            // zstd on the tunnel. The response filter decodes it for clients
+            // that cannot accept zstd. Explicit request headers below can
+            // override this.
             if cfg.wireguard {
-                if let Some(accept) = session
-                    .req_header()
-                    .headers
-                    .get("accept-encoding")
-                    .and_then(|v| v.to_str().ok())
-                {
-                    if let Some(preferred) =
-                        compress::prefer_upstream(accept, &["zstd", "br", "gzip", "deflate"])
-                    {
-                        upstream_request.insert_header("accept-encoding", preferred)?;
-                    }
-                }
+                upstream_request.insert_header("accept-encoding", "zstd")?;
             }
             for (k, v) in &cfg.request_headers {
                 let _ = upstream_request.insert_header(k.clone(), v.as_str());
@@ -916,7 +946,8 @@ impl ProxyHttp for BastionProxy {
                 .headers
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_string();
             let already_encoded = upstream_response.headers.contains_key("content-encoding");
             let has_range = upstream_response.headers.contains_key("content-range");
             let no_transform = upstream_response
@@ -932,13 +963,71 @@ impl ProxyHttp for BastionProxy {
                 .and_then(|v| v.parse::<u64>().ok())
                 .map(|v| v < 512)
                 .unwrap_or(false);
+            // If the upstream sent zstd but the client cannot decode it, drop
+            // the header, decode the body, and optionally re-encode to br or
+            // gzip for the client.
+            let upstream_encoding = upstream_response
+                .headers
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            if upstream_encoding.eq_ignore_ascii_case("zstd")
+                && (200..300).contains(&status)
+                && session.req_header().method.as_str() != "HEAD"
+            {
+                let client_accepts_zstd =
+                    compress::negotiate(accept, &["zstd".to_string()], false).is_some();
+                if !client_accepts_zstd {
+                    match compress::Decoder::new() {
+                        Ok(decoder) => {
+                            ctx.decoder = Some(decoder);
+                            upstream_response.remove_header("content-length");
+                            upstream_response.remove_header("content-encoding");
+                            let reencode = compress::negotiate(
+                                accept,
+                                &["br".to_string(), "gzip".to_string()],
+                                false,
+                            );
+                            if let Some(encoding) = reencode {
+                                if let Ok(encoder) = Encoder::new(encoding) {
+                                    upstream_response
+                                        .insert_header("Content-Encoding", encoding.as_str())?;
+                                    ctx.compressor = Some(encoder);
+                                    if let Some(trace) = ctx.trace.as_mut() {
+                                        trace.compression =
+                                            format!("zstd->{}", encoding.as_str());
+                                    }
+                                }
+                            } else if let Some(trace) = ctx.trace.as_mut() {
+                                trace.compression = "zstd->identity".to_string();
+                            }
+                            let vary = upstream_response
+                                .headers
+                                .get("vary")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            if !vary.to_ascii_lowercase().contains("accept-encoding") {
+                                let vary = if vary.is_empty() {
+                                    "Accept-Encoding".to_string()
+                                } else {
+                                    format!("{vary}, Accept-Encoding")
+                                };
+                                upstream_response.insert_header("Vary", vary)?;
+                            }
+                        }
+                        Err(err) => log::error!("cannot create zstd decoder: {err}"),
+                    }
+                }
+            }
             let compressible = (200..300).contains(&status)
                 && session.req_header().method.as_str() != "HEAD"
                 && !already_encoded
                 && !has_range
                 && !no_transform
                 && !small_body
-                && compress::is_compressible(content_type);
+                && compress::is_compressible(&content_type);
             if compressible {
                 if let Some(encoding) = compress::negotiate(accept, &cfg.compression, cfg.gzip) {
                     if let Ok(encoder) = Encoder::new(encoding) {

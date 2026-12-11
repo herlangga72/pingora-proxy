@@ -102,61 +102,6 @@ pub fn negotiate(accept: &str, configured: &[String], gzip: bool) -> Option<Enco
     best.map(|(enc, _, _)| enc)
 }
 
-/// Reorder the client's `Accept-Encoding` so the upstream prefers the given
-/// encodings, while staying within what the client can decode. Returns `None`
-/// when nothing usable is advertised and the header should be left as-is.
-///
-/// This is used for WireGuard upstreams so the tunnel carries zstd whenever
-/// both the peer and the client support it, without forcing an encoding the
-/// client cannot read.
-pub fn prefer_upstream(accept: &str, priority: &[&str]) -> Option<String> {
-    let mut accepted: Vec<String> = Vec::new();
-    let mut wildcard = false;
-    for part in accept.split(',') {
-        let mut bits = part.trim().split(';');
-        let name = bits.next().unwrap_or("").trim().to_ascii_lowercase();
-        if name.is_empty() {
-            continue;
-        }
-        let mut q = 1.0f32;
-        for param in bits {
-            let param = param.trim();
-            if let Some(v) = param.strip_prefix("q=") {
-                q = v.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
-            }
-        }
-        if q <= 0.0 {
-            continue;
-        }
-        if name == "*" {
-            wildcard = true;
-        } else {
-            accepted.push(name);
-        }
-    }
-
-    let mut out: Vec<String> = Vec::new();
-    for name in priority {
-        let name = name.to_ascii_lowercase();
-        let usable = wildcard || accepted.iter().any(|item| item == &name);
-        if usable && !out.contains(&name) {
-            out.push(name);
-        }
-    }
-    // Keep any other explicit, known encodings as lower-priority options.
-    for name in accepted {
-        if name != "identity" && !out.contains(&name) && parse_encoding(&name).is_some() {
-            out.push(name);
-        }
-    }
-
-    if out.is_empty() {
-        None
-    } else {
-        Some(out.join(", "))
-    }
-}
-
 pub struct Encoder {
     inner: Option<Inner>,
 }
@@ -247,6 +192,47 @@ impl Inner {
     }
 }
 
+/// Streaming zstd decoder. Used when an upstream sends zstd but the client
+/// cannot decode it.
+pub struct Decoder {
+    inner: zstd::stream::raw::Decoder<'static>,
+}
+
+impl Decoder {
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            inner: zstd::stream::raw::Decoder::new()?,
+        })
+    }
+
+    /// Decode a chunk. The decoder keeps its own state across calls. When
+    /// `end` is true, drain any buffered output.
+    pub fn decode(&mut self, input: &[u8], end: bool) -> std::io::Result<Vec<u8>> {
+        use zstd::stream::raw::Operation;
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut rest = input;
+        loop {
+            let status = self.inner.run_on_buffers(rest, &mut buf)?;
+            out.extend_from_slice(&buf[..status.bytes_written]);
+            rest = &rest[status.bytes_read..];
+            if rest.is_empty() || (status.bytes_read == 0 && status.bytes_written == 0) {
+                break;
+            }
+        }
+        if end {
+            loop {
+                let status = self.inner.run_on_buffers(&[], &mut buf)?;
+                out.extend_from_slice(&buf[..status.bytes_written]);
+                if status.bytes_written == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Compression is only useful for text-like responses. Images, video, archives,
 /// and already-encoded bodies are left untouched.
 pub fn is_compressible(content_type: &str) -> bool {
@@ -301,27 +287,13 @@ mod tests {
     }
 
     #[test]
-    fn upstream_prefers_zstd_within_client_support() {
-        assert_eq!(
-            prefer_upstream("gzip, deflate, br, zstd", &["zstd", "br", "gzip"]),
-            Some("zstd, br, gzip, deflate".to_string())
-        );
-        assert_eq!(
-            prefer_upstream("gzip", &["zstd", "br", "gzip"]),
-            Some("gzip".to_string())
-        );
-        assert_eq!(
-            prefer_upstream("br", &["zstd", "br", "gzip"]),
-            Some("br".to_string())
-        );
-        assert_eq!(
-            prefer_upstream("zstd;q=0, gzip;q=1", &["zstd", "br", "gzip"]),
-            Some("gzip".to_string())
-        );
-        assert_eq!(
-            prefer_upstream("*", &["zstd", "br", "gzip"]),
-            Some("zstd, br, gzip".to_string())
-        );
-        assert_eq!(prefer_upstream("identity", &["zstd", "br", "gzip"]), None);
+    fn decodes_zstd_stream() {
+        let mut encoder = Encoder::new(Encoding::Zstd).unwrap();
+        let compressed = encoder.encode(b"hello world hello world", true).unwrap();
+        let mid = compressed.len() / 2;
+        let mut decoder = Decoder::new().unwrap();
+        let mut out = decoder.decode(&compressed[..mid], false).unwrap();
+        out.extend(decoder.decode(&compressed[mid..], true).unwrap());
+        assert_eq!(out, b"hello world hello world");
     }
 }
