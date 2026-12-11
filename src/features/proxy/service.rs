@@ -863,6 +863,23 @@ impl ProxyHttp for BastionProxy {
                     }
                 }
             }
+            // For WireGuard peers, ask for zstd first so the tunnel carries the
+            // best encoding the client can still decode. Explicit request
+            // headers below can override this.
+            if cfg.wireguard {
+                if let Some(accept) = session
+                    .req_header()
+                    .headers
+                    .get("accept-encoding")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if let Some(preferred) =
+                        compress::prefer_upstream(accept, &["zstd", "br", "gzip", "deflate"])
+                    {
+                        upstream_request.insert_header("accept-encoding", preferred)?;
+                    }
+                }
+            }
             for (k, v) in &cfg.request_headers {
                 let _ = upstream_request.insert_header(k.clone(), v.as_str());
             }

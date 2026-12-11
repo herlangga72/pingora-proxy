@@ -102,6 +102,61 @@ pub fn negotiate(accept: &str, configured: &[String], gzip: bool) -> Option<Enco
     best.map(|(enc, _, _)| enc)
 }
 
+/// Reorder the client's `Accept-Encoding` so the upstream prefers the given
+/// encodings, while staying within what the client can decode. Returns `None`
+/// when nothing usable is advertised and the header should be left as-is.
+///
+/// This is used for WireGuard upstreams so the tunnel carries zstd whenever
+/// both the peer and the client support it, without forcing an encoding the
+/// client cannot read.
+pub fn prefer_upstream(accept: &str, priority: &[&str]) -> Option<String> {
+    let mut accepted: Vec<String> = Vec::new();
+    let mut wildcard = false;
+    for part in accept.split(',') {
+        let mut bits = part.trim().split(';');
+        let name = bits.next().unwrap_or("").trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let mut q = 1.0f32;
+        for param in bits {
+            let param = param.trim();
+            if let Some(v) = param.strip_prefix("q=") {
+                q = v.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+            }
+        }
+        if q <= 0.0 {
+            continue;
+        }
+        if name == "*" {
+            wildcard = true;
+        } else {
+            accepted.push(name);
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for name in priority {
+        let name = name.to_ascii_lowercase();
+        let usable = wildcard || accepted.iter().any(|item| item == &name);
+        if usable && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    // Keep any other explicit, known encodings as lower-priority options.
+    for name in accepted {
+        if name != "identity" && !out.contains(&name) && parse_encoding(&name).is_some() {
+            out.push(name);
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join(", "))
+    }
+}
+
 pub struct Encoder {
     inner: Option<Inner>,
 }
@@ -243,5 +298,30 @@ mod tests {
             out.extend(encoder.encode(b"world", true).unwrap());
             assert!(!out.is_empty(), "{:?}", encoding);
         }
+    }
+
+    #[test]
+    fn upstream_prefers_zstd_within_client_support() {
+        assert_eq!(
+            prefer_upstream("gzip, deflate, br, zstd", &["zstd", "br", "gzip"]),
+            Some("zstd, br, gzip, deflate".to_string())
+        );
+        assert_eq!(
+            prefer_upstream("gzip", &["zstd", "br", "gzip"]),
+            Some("gzip".to_string())
+        );
+        assert_eq!(
+            prefer_upstream("br", &["zstd", "br", "gzip"]),
+            Some("br".to_string())
+        );
+        assert_eq!(
+            prefer_upstream("zstd;q=0, gzip;q=1", &["zstd", "br", "gzip"]),
+            Some("gzip".to_string())
+        );
+        assert_eq!(
+            prefer_upstream("*", &["zstd", "br", "gzip"]),
+            Some("zstd, br, gzip".to_string())
+        );
+        assert_eq!(prefer_upstream("identity", &["zstd", "br", "gzip"]), None);
     }
 }
