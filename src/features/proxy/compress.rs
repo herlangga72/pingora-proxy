@@ -106,6 +106,14 @@ pub struct Encoder {
     inner: Option<Inner>,
 }
 
+fn zstd_level() -> i32 {
+    std::env::var("ZSTD_LEVEL")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(|v| v.clamp(1, 19))
+        .unwrap_or(3)
+}
+
 enum Inner {
     Gzip(GzEncoder<Vec<u8>>),
     Deflate(ZlibEncoder<Vec<u8>>),
@@ -116,15 +124,24 @@ enum Inner {
 impl Encoder {
     pub fn new(encoding: Encoding) -> std::io::Result<Self> {
         let inner = match encoding {
-            Encoding::Gzip => Inner::Gzip(GzEncoder::new(Vec::new(), FlateLevel::new(5))),
-            Encoding::Deflate => Inner::Deflate(ZlibEncoder::new(Vec::new(), FlateLevel::new(5))),
+            Encoding::Gzip => Inner::Gzip(GzEncoder::new(
+                Vec::with_capacity(OUT_RESERVE),
+                FlateLevel::new(5),
+            )),
+            Encoding::Deflate => Inner::Deflate(ZlibEncoder::new(
+                Vec::with_capacity(OUT_RESERVE),
+                FlateLevel::new(5),
+            )),
             Encoding::Brotli => Inner::Brotli(Box::new(CompressorWriter::new(
-                Vec::new(),
+                Vec::with_capacity(OUT_RESERVE),
                 32 * 1024,
                 5,
                 22,
             ))),
-            Encoding::Zstd => Inner::Zstd(ZstdEncoder::new(Vec::new(), 3)?),
+            Encoding::Zstd => Inner::Zstd(ZstdEncoder::new(
+                Vec::with_capacity(OUT_RESERVE),
+                zstd_level(),
+            )?),
         };
         Ok(Self { inner: Some(inner) })
     }
@@ -137,47 +154,55 @@ impl Encoder {
                 .inner
                 .take()
                 .ok_or_else(|| std::io::Error::other("encoder finished"))?;
-            let mut out = inner.write_flush(input)?;
+            let mut out = inner.write(input)?;
             out.extend(inner.finish()?);
             return Ok(out);
         }
         let Some(inner) = self.inner.as_mut() else {
             return Err(std::io::Error::other("encoder finished"));
         };
-        inner.write_flush(input)
+        inner.write(input)
     }
 }
 
+const OUT_RESERVE: usize = 32 * 1024;
+
+fn take_out(buf: &mut Vec<u8>) -> Vec<u8> {
+    let out = std::mem::take(buf);
+    buf.reserve(OUT_RESERVE);
+    out
+}
+
 impl Inner {
-    fn write_flush(&mut self, input: &[u8]) -> std::io::Result<Vec<u8>> {
+    /// Feed input and return only the bytes the encoder has actually
+    /// produced. Do not flush here: zstd and brotli batch much better when
+    /// they are allowed to fill their own buffers. Flushing on every HTTP
+    /// chunk creates tiny blocks and wastes both ratio and CPU.
+    fn write(&mut self, input: &[u8]) -> std::io::Result<Vec<u8>> {
         match self {
             Inner::Gzip(encoder) => {
                 if !input.is_empty() {
                     encoder.write_all(input)?;
                 }
-                encoder.flush()?;
-                Ok(std::mem::take(encoder.get_mut()))
+                Ok(take_out(encoder.get_mut()))
             }
             Inner::Deflate(encoder) => {
                 if !input.is_empty() {
                     encoder.write_all(input)?;
                 }
-                encoder.flush()?;
-                Ok(std::mem::take(encoder.get_mut()))
+                Ok(take_out(encoder.get_mut()))
             }
             Inner::Brotli(encoder) => {
                 if !input.is_empty() {
                     encoder.write_all(input)?;
                 }
-                encoder.flush()?;
-                Ok(std::mem::take(encoder.get_mut()))
+                Ok(take_out(encoder.get_mut()))
             }
             Inner::Zstd(encoder) => {
                 if !input.is_empty() {
                     encoder.write_all(input)?;
                 }
-                encoder.flush()?;
-                Ok(std::mem::take(encoder.get_mut()))
+                Ok(take_out(encoder.get_mut()))
             }
         }
     }
@@ -196,12 +221,14 @@ impl Inner {
 /// cannot decode it.
 pub struct Decoder {
     inner: zstd::stream::raw::Decoder<'static>,
+    buf: Vec<u8>,
 }
 
 impl Decoder {
     pub fn new() -> std::io::Result<Self> {
         Ok(Self {
             inner: zstd::stream::raw::Decoder::new()?,
+            buf: vec![0u8; 64 * 1024],
         })
     }
 
@@ -209,11 +236,11 @@ impl Decoder {
     /// `end` is true, drain any buffered output.
     pub fn decode(&mut self, input: &[u8], end: bool) -> std::io::Result<Vec<u8>> {
         use zstd::stream::raw::Operation;
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 64 * 1024];
+        let Self { inner, buf } = self;
+        let mut out = Vec::with_capacity(input.len().saturating_mul(3).max(4096));
         let mut rest = input;
         loop {
-            let status = self.inner.run_on_buffers(rest, &mut buf)?;
+            let status = inner.run_on_buffers(rest, &mut buf[..])?;
             out.extend_from_slice(&buf[..status.bytes_written]);
             rest = &rest[status.bytes_read..];
             if rest.is_empty() || (status.bytes_read == 0 && status.bytes_written == 0) {
@@ -222,7 +249,7 @@ impl Decoder {
         }
         if end {
             loop {
-                let status = self.inner.run_on_buffers(&[], &mut buf)?;
+                let status = inner.run_on_buffers(&[], &mut buf[..])?;
                 out.extend_from_slice(&buf[..status.bytes_written]);
                 if status.bytes_written == 0 {
                     break;
@@ -239,6 +266,11 @@ pub fn is_compressible(content_type: &str) -> bool {
     let ct = content_type.to_ascii_lowercase();
     if ct.is_empty() {
         return true;
+    }
+    // Never buffer an event stream. Compression wants to fill a block before
+    // emitting, which would stall token-by-token responses.
+    if ct.starts_with("text/event-stream") {
+        return false;
     }
     ct.starts_with("text/")
         || ct.contains("json")
@@ -295,5 +327,27 @@ mod tests {
         let mut out = decoder.decode(&compressed[..mid], false).unwrap();
         out.extend(decoder.decode(&compressed[mid..], true).unwrap());
         assert_eq!(out, b"hello world hello world");
+    }
+
+    #[test]
+    fn batches_small_chunks_and_roundtrips() {
+        let mut encoder = Encoder::new(Encoding::Zstd).unwrap();
+        let mut compressed = Vec::new();
+        for _ in 0..64 {
+            compressed.extend(encoder.encode(&[b'a'; 1024], false).unwrap());
+        }
+        compressed.extend(encoder.encode(&[], true).unwrap());
+        assert!(!compressed.is_empty());
+        let mut decoder = Decoder::new().unwrap();
+        let decoded = decoder.decode(&compressed, true).unwrap();
+        assert_eq!(decoded.len(), 64 * 1024);
+        assert_eq!(&decoded[..], &[b'a'; 64 * 1024][..]);
+    }
+
+    #[test]
+    fn sse_is_not_compressible() {
+        assert!(!is_compressible("text/event-stream"));
+        assert!(!is_compressible("text/event-stream; charset=utf-8"));
+        assert!(is_compressible("text/html"));
     }
 }
