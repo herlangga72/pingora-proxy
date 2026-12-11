@@ -114,6 +114,27 @@ fn zstd_level() -> i32 {
         .unwrap_or(3)
 }
 
+fn zstd_large_level() -> i32 {
+    std::env::var("ZSTD_LARGE_LEVEL")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(|v| v.clamp(1, 19))
+        .unwrap_or_else(zstd_level)
+}
+
+/// Use a stronger level only when the body is large enough to amortize it.
+/// Bodies under 3 MB keep the fast level. Larger bodies use the bulk level.
+pub fn zstd_level_for(len: Option<u64>) -> i32 {
+    pick_zstd_level(len, zstd_level(), zstd_large_level())
+}
+
+fn pick_zstd_level(len: Option<u64>, base: i32, large: i32) -> i32 {
+    match len {
+        Some(n) if n >= 3 * 1024 * 1024 => large,
+        _ => base,
+    }
+}
+
 enum Inner {
     Gzip(GzEncoder<Vec<u8>>),
     Deflate(ZlibEncoder<Vec<u8>>),
@@ -123,14 +144,21 @@ enum Inner {
 
 impl Encoder {
     pub fn new(encoding: Encoding) -> std::io::Result<Self> {
+        Self::new_with_zstd_level(encoding, zstd_level())
+    }
+
+    pub fn new_with_zstd_level(
+        encoding: Encoding,
+        zstd_level: i32,
+    ) -> std::io::Result<Self> {
         let inner = match encoding {
             Encoding::Gzip => Inner::Gzip(GzEncoder::new(
                 Vec::with_capacity(OUT_RESERVE),
-                FlateLevel::new(5),
+                FlateLevel::new(4),
             )),
             Encoding::Deflate => Inner::Deflate(ZlibEncoder::new(
                 Vec::with_capacity(OUT_RESERVE),
-                FlateLevel::new(5),
+                FlateLevel::new(4),
             )),
             Encoding::Brotli => Inner::Brotli(Box::new(CompressorWriter::new(
                 Vec::with_capacity(OUT_RESERVE),
@@ -140,7 +168,7 @@ impl Encoder {
             ))),
             Encoding::Zstd => Inner::Zstd(ZstdEncoder::new(
                 Vec::with_capacity(OUT_RESERVE),
-                zstd_level(),
+                zstd_level,
             )?),
         };
         Ok(Self { inner: Some(inner) })
@@ -349,5 +377,13 @@ mod tests {
         assert!(!is_compressible("text/event-stream"));
         assert!(!is_compressible("text/event-stream; charset=utf-8"));
         assert!(is_compressible("text/html"));
+    }
+
+    #[test]
+    fn picks_zstd_level_at_three_mb() {
+        let three = 3 * 1024 * 1024;
+        assert_eq!(pick_zstd_level(Some(three - 1), 3, 5), 3);
+        assert_eq!(pick_zstd_level(Some(three), 3, 5), 5);
+        assert_eq!(pick_zstd_level(None, 3, 5), 3);
     }
 }

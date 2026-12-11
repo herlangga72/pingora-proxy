@@ -956,16 +956,15 @@ impl ProxyHttp for BastionProxy {
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.to_ascii_lowercase().contains("no-transform"))
                 .unwrap_or(false);
-            let small_body = upstream_response
+            let content_length = upstream_response
                 .headers
                 .get("content-length")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|v| v < 512)
-                .unwrap_or(false);
+                .and_then(|v| v.parse::<u64>().ok());
+            let small_body = content_length.map(|v| v < 512).unwrap_or(false);
             // If the upstream sent zstd but the client cannot decode it, drop
-            // the header, decode the body, and optionally re-encode to br or
-            // gzip for the client.
+            // the header, decode the body, and optionally re-encode to gzip
+            // (preferred, much cheaper on the hub) or br.
             let upstream_encoding = upstream_response
                 .headers
                 .get("content-encoding")
@@ -986,7 +985,7 @@ impl ProxyHttp for BastionProxy {
                             upstream_response.remove_header("content-encoding");
                             let reencode = compress::negotiate(
                                 accept,
-                                &["br".to_string(), "gzip".to_string()],
+                                &["gzip".to_string(), "br".to_string()],
                                 false,
                             );
                             if let Some(encoding) = reencode {
@@ -1030,7 +1029,10 @@ impl ProxyHttp for BastionProxy {
                 && compress::is_compressible(&content_type);
             if compressible {
                 if let Some(encoding) = compress::negotiate(accept, &cfg.compression, cfg.gzip) {
-                    if let Ok(encoder) = Encoder::new(encoding) {
+                    let zstd_level = compress::zstd_level_for(content_length);
+                    if let Ok(encoder) =
+                        Encoder::new_with_zstd_level(encoding, zstd_level)
+                    {
                         upstream_response.remove_header("content-length");
                         upstream_response.insert_header("Content-Encoding", encoding.as_str())?;
                         let vary = upstream_response
