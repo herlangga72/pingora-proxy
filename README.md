@@ -207,6 +207,14 @@ disable automatic compression because the proxy stores one object per
 encoding. Set the error-caching minimum TTL to 0 so a freshly uploaded object
 is visible immediately. Leave `cdn_base_url` empty to read directly from S3.
 
+The proxy identifies itself as `pingora-proxy/<version>`. CloudFront rejects
+requests without a `User-Agent`, and a WAF in front of the distribution may do
+the same, so allow that agent. A 403 answered by CloudFront itself (rather than
+by S3) is counted as an L2 error instead of being treated as a cache miss.
+Stored objects get `Cache-Control: public, max-age=<ttl_secs>`, so the edge
+expires on the same schedule as the object metadata; when reading through
+CloudFront, freshness is taken from the edge's `Age`/`Cache-Control`.
+
 This removes S3 egress, not hub egress. Clients still connect to the proxy.
 The proxy only asks CloudFront for objects that missed the in-memory cache, so
 hot assets never leave the hub.

@@ -15,6 +15,11 @@ type HmacSha256 = Hmac<Sha256>;
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+/// CloudFront (and WAFs in front of it) can reject requests that carry no
+/// `User-Agent`. reqwest does not set one by default, which turned every L2
+/// read into a silent miss. Sign with a stable agent instead.
+const USER_AGENT: &str = concat!("pingora-proxy/", env!("CARGO_PKG_VERSION"));
+
 pub const S3_CONFIG_KEY: &str = "s3_cache";
 pub const S3_CONFIG_FILE: &str = "/etc/pingora-proxy/s3-cache.json";
 
@@ -346,6 +351,7 @@ impl S3Cache {
     fn new(config: S3Config) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(900))
+            .user_agent(USER_AGENT)
             .build()
             .map_err(|error| error.to_string())?;
         Ok(Self {
@@ -425,6 +431,10 @@ impl S3Cache {
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
+        log::debug!(
+            "S3 L2 miss host={host} uri={uri} enc={} key={key}",
+            preferred.as_str()
+        );
         self.set_backoff(url_key, Duration::from_secs(5));
         None
     }
@@ -470,9 +480,15 @@ impl S3Cache {
         if let Some(value) = value_of("content-encoding") {
             headers.push(("Content-Encoding".to_string(), value));
         }
-        if let Some(value) = value_of("cache-control") {
-            headers.push(("Cache-Control".to_string(), value));
-        }
+        // CloudFront must expire its edge copy on the same schedule as the
+        // object TTL. Keeping the origin's longer max-age made the edge serve
+        // copies whose stored metadata had already expired, so every request
+        // looked like a miss.
+        let ttl = candidate.ttl.min(self.config.ttl);
+        let cache_control = value_of("cache-control")
+            .map(|value| capped_cache_control(&value, ttl))
+            .unwrap_or_else(|| format!("public, max-age={}", ttl.as_secs()));
+        headers.push(("Cache-Control".to_string(), cache_control));
         if let Some(value) = value_of("etag") {
             headers.push(("x-amz-meta-origin-etag".to_string(), value));
         }
@@ -481,7 +497,6 @@ impl S3Cache {
         }
         headers.push(("x-amz-meta-host".to_string(), candidate.host.clone()));
         headers.push(("x-amz-meta-uri".to_string(), candidate.uri.clone()));
-        let ttl = candidate.ttl.min(self.config.ttl);
         let this = Arc::clone(self);
         let url_key = cache::url_hash(&candidate.host, &candidate.uri);
         tokio::spawn(async move {
@@ -610,9 +625,29 @@ impl S3Cache {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND
-            || response.status() == reqwest::StatusCode::FORBIDDEN
-        {
+        log::debug!(
+            "CDN GET {url} -> {} server={:?} x-cache={:?} ce={:?} expires={:?}",
+            response.status(),
+            response.headers().get("server"),
+            response.headers().get("x-cache"),
+            response.headers().get("content-encoding"),
+            response.headers().get("x-amz-meta-expires-at"),
+        );
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            // A missing object reaches CloudFront as an S3 403. An edge or WAF
+            // denial also returns 403, but it is answered by CloudFront itself,
+            // so keep that visible instead of counting it as a cold miss.
+            if cdn_edge_denial(response.headers()) {
+                let cache = response
+                    .headers()
+                    .get("x-cache")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("-");
+                return Err(format!("CDN GET 403 (edge denial, x-cache={cache})"));
+            }
             return Ok(None);
         }
         if !response.status().is_success() {
@@ -641,14 +676,19 @@ impl S3Cache {
         let age = header("age")
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
-        let remaining = header("x-amz-meta-expires-at")
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(|expires| expires.saturating_sub(unix_secs()))
+        // The edge copy's `Age` and `Cache-Control` describe the freshness of
+        // the body that CloudFront just returned. Prefer them over the object's
+        // stored metadata: a stale edge copy can carry an already-expired
+        // `x-amz-meta-expires-at`, which used to turn every request into a miss
+        // until the edge TTL ran out.
+        let remaining = header("cache-control")
+            .as_deref()
+            .and_then(cache_control_max_age)
+            .map(|ttl| ttl.saturating_sub(age))
             .or_else(|| {
-                header("cache-control")
-                    .as_deref()
-                    .and_then(cache_control_max_age)
-                    .map(|ttl| ttl.saturating_sub(age))
+                header("x-amz-meta-expires-at")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|expires| expires.saturating_sub(unix_secs()))
             })
             .unwrap_or(300);
         if remaining == 0 {
@@ -1072,6 +1112,17 @@ fn path_ends_with_ignore_case(path: &str, suffix: &str) -> bool {
     path.len() >= suffix.len() && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
+/// A missing object reaches CloudFront as an S3 403 (`server: AmazonS3`).
+/// A WAF or edge denial is answered by CloudFront itself, so it must not be
+/// mistaken for a cold cache miss.
+fn cdn_edge_denial(headers: &http::HeaderMap) -> bool {
+    !headers
+        .get("server")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.eq_ignore_ascii_case("AmazonS3"))
+        .unwrap_or(false)
+}
+
 fn cache_control_max_age(value: &str) -> Option<u64> {
     for part in value.split(',') {
         let part = part.trim();
@@ -1081,6 +1132,16 @@ fn cache_control_max_age(value: &str) -> Option<u64> {
         return rest.trim().trim_matches('"').parse::<u64>().ok();
     }
     None
+}
+
+/// Keep client and edge caching in sync with the object TTL. The value is
+/// replayed on cache hits, so it must never exceed `ttl`.
+fn capped_cache_control(original: &str, ttl: Duration) -> String {
+    let mut value = format!("public, max-age={}", ttl.as_secs());
+    if original.to_ascii_lowercase().contains("immutable") {
+        value.push_str(", immutable");
+    }
+    value
 }
 
 fn auth_failure(body: &str) -> bool {
@@ -1167,6 +1228,18 @@ mod tests {
     }
 
     #[test]
+    fn caps_stored_cache_control_to_the_object_ttl() {
+        assert_eq!(
+            capped_cache_control("public, max-age=31536000, immutable", Duration::from_secs(86_400)),
+            "public, max-age=86400, immutable"
+        );
+        assert_eq!(
+            capped_cache_control("max-age=60", Duration::from_secs(600)),
+            "public, max-age=600"
+        );
+    }
+
+    #[test]
     fn distinguishes_missing_objects_from_bad_credentials() {
         assert!(!auth_failure(
             "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
@@ -1181,6 +1254,16 @@ mod tests {
             error_code("<Error><Code>SignatureDoesNotMatch</Code></Error>"),
             "SignatureDoesNotMatch"
         );
+    }
+
+    #[test]
+    fn distinguishes_cdn_edge_denials_from_missing_objects() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("server", "AmazonS3".parse().unwrap());
+        assert!(!cdn_edge_denial(&headers));
+        headers.insert("server", "CloudFront".parse().unwrap());
+        assert!(cdn_edge_denial(&headers));
+        assert!(cdn_edge_denial(&http::HeaderMap::new()));
     }
 
     #[test]
@@ -1435,4 +1518,5 @@ mod tests {
         assert_eq!(object.body, body);
         assert_eq!(object.header("Content-Encoding"), Some("zstd"));
     }
+
 }
