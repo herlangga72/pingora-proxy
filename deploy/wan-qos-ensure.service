@@ -1,0 +1,6 @@
+[Unit]
+Description=Re-apply wan-qos shaping if interfaces were recreated (wg0 is managed by the panel)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wan-qos ensure

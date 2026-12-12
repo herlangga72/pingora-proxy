@@ -1,0 +1,16 @@
+[Unit]
+Description=wan-qos per-client fair queueing for the WireGuard gateway
+Documentation=file:/usr/local/sbin/wan-qos
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/wan-qos apply
+ExecReload=/usr/local/sbin/wan-qos apply
+ExecStop=/usr/local/sbin/wan-qos off
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

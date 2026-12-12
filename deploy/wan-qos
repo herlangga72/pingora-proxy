@@ -1,0 +1,221 @@
+#!/bin/sh
+# wan-qos -- per-client traffic control for the WireGuard gateway
+#
+# Measured 2026-12-12 on digital-ocean-bastion (eth0):
+#   download ~360 Mbit (multi-stream), upload ~31-41 Mbit
+# Topology: clients on wg0 (10.144.240.0/20) -> forward -> masquerade out eth0
+#
+# Policy, all per peer so a heavy client only starves itself:
+#
+#   wg0 rx (client uploads)  -> ifb-wgup: cake, capped to UP_MBIT, dual-srchost
+#                               fairness means each tunnel IP gets an equal share
+#   wg0 tx (client downloads)-> HTB: one class per peer (rate=share, ceil=CLIENT_CEIL),
+#                               fq_codel per class, plus a priority class for
+#                               DSCP-marked interactive traffic
+#   eth0 tx                  -> left on fq; both directions are already paced
+#
+# Interactive traffic (DNS, SSH, ICMP, any packet under 300 bytes) is marked CS4
+# by nftables and lands in the priority lane / voice-video tin.
+#
+# Usage: wan-qos {apply|ensure|status|off}
+# Tunables (env): UP_MBIT DOWN_MBIT CLIENT_CEIL INTERACTIVE_MBIT
+
+set -eu
+
+# serialise concurrent runs (systemd timer, guard loop, manual)
+if [ -z "${WANQOS_LOCKED:-}" ] && command -v flock >/dev/null 2>&1; then
+	WANQOS_LOCKED=1
+	export WANQOS_LOCKED
+	exec flock -w 30 /run/wan-qos.lock "$0" "$@"
+fi
+
+WAN=${WAN:-eth0}
+TUN=${TUN:-wg0}
+IFB_UP=${IFB_UP:-ifb-wgup}
+
+UP_MBIT=${UP_MBIT:-28}                 # uplink pacing for client uploads
+DOWN_MBIT=${DOWN_MBIT:-300}            # aggregate cap for client downloads
+CLIENT_CEIL=${CLIENT_CEIL:-100}        # burst ceiling per client (Mbit)
+INTERACTIVE_MBIT=${INTERACTIVE_MBIT:-30}
+
+TC=/usr/sbin/tc
+IP=/usr/sbin/ip
+NFT=/usr/sbin/nft
+WG=/usr/bin/wg
+MODPROBE=/usr/sbin/modprobe
+
+log() { printf '%s\n' "wan-qos: $*"; }
+
+modprobe_all() {
+	for m in sch_cake sch_htb sch_fq_codel sch_ingress act_mirred cls_u32 cls_matchall ifb; do
+		[ -x "$MODPROBE" ] && "$MODPROBE" -q "$m" 2>/dev/null || true
+	done
+}
+
+ensure_ifb() {
+	"$IP" link show "$1" >/dev/null 2>&1 || "$IP" link add "$1" type ifb
+	"$IP" link set "$1" up
+}
+
+peer_ips() {
+	[ -x "$WG" ] || { log "wg not found, no per-peer classes"; return 0; }
+	"$WG" show "$TUN" allowed-ips 2>/dev/null | awk 'NF>1 {split($2,a,"/"); print a[1]}' | sort -u
+}
+
+mark_interactive() {
+	[ -x "$NFT" ] || return 0
+	"$NFT" delete table inet wanqos 2>/dev/null || true
+	"$NFT" -f - <<-EOF || log "warning: could not install DSCP marks"
+	table inet wanqos {
+		chain dscp_fwd {
+			type filter hook forward priority mangle; policy accept;
+			meta nfproto ipv4 ip dscp 0 udp dport 53 ip dscp set cs4
+			meta nfproto ipv4 ip dscp 0 tcp dport 53 ip dscp set cs4
+			meta nfproto ipv6 ip6 dscp 0 udp dport 53 ip6 dscp set cs4
+			meta nfproto ipv6 ip6 dscp 0 tcp dport 53 ip6 dscp set cs4
+			meta nfproto ipv4 ip dscp 0 tcp dport 22 ip dscp set cs4
+			meta nfproto ipv6 ip6 dscp 0 tcp dport 22 ip6 dscp set cs4
+			meta nfproto ipv4 ip dscp 0 icmp type { echo-request, echo-reply, destination-unreachable, time-exceeded } ip dscp set cs4
+			meta nfproto ipv6 ip6 dscp 0 icmpv6 type { echo-request, echo-reply, packet-too-big, destination-unreachable } ip6 dscp set cs4
+			meta nfproto ipv4 ip dscp 0 meta length lt 300 ip dscp set cs4
+			meta nfproto ipv6 ip6 dscp 0 meta length lt 300 ip6 dscp set cs4
+		}
+		chain dscp_local {
+			type filter hook output priority mangle; policy accept;
+			meta nfproto ipv4 ip dscp 0 tcp sport 22 ip dscp set cs4
+			meta nfproto ipv4 ip dscp 0 tcp dport 53 ip dscp set cs4
+			meta nfproto ipv4 ip dscp 0 icmp type { echo-request, echo-reply } ip dscp set cs4
+		}
+		chain fwmark_local {
+			type filter hook output priority mangle; policy accept;
+			meta mark set 0x1
+		}
+	}
+	EOF
+}
+
+# traffic the box originates (panel, proxy, ssh, dns) gets its own lane on eth0
+# so it cannot be starved by client traffic and never eats the whole uplink
+setup_local_guard() {
+	"$TC" qdisc del dev "$WAN" root 2>/dev/null || true
+	"$TC" qdisc replace dev "$WAN" root handle 1: htb default 2 r2q 10
+	"$TC" class replace dev "$WAN" parent 1: classid 1:2 htb \
+		rate 900mbit ceil 900mbit quantum 1500
+	"$TC" qdisc replace dev "$WAN" parent 1:2 handle 12: fq_codel
+	"$TC" class replace dev "$WAN" parent 1: classid 1:1 htb \
+		rate "${UP_MBIT}mbit" ceil "${UP_MBIT}mbit" prio 0 \
+		quantum 1500 burst 20k cburst 20k
+	"$TC" qdisc replace dev "$WAN" parent 1:1 handle 11: fq_codel
+	mark_interactive
+	"$TC" filter replace dev "$WAN" parent 1: protocol all prio 1 \
+		handle 1 fw flowid 1:1
+}
+
+# client uploads: pace wg0 ingress through a fair queue
+setup_upload() {
+	ensure_ifb "$IFB_UP"
+	"$TC" qdisc del dev "$TUN" ingress 2>/dev/null || true
+	"$TC" qdisc replace dev "$TUN" handle ffff: ingress
+	"$TC" filter replace dev "$TUN" parent ffff: protocol all prio 10 \
+		matchall action mirred egress redirect dev "$IFB_UP"
+	"$TC" qdisc replace dev "$IFB_UP" root cake \
+		bandwidth "${UP_MBIT}Mbit" diffserv4 dual-srchost ack-filter split-gso
+}
+
+# client downloads: one capped class per peer, plus an interactive lane
+setup_download() {
+	"$TC" qdisc del dev "$TUN" root 2>/dev/null || true
+	"$TC" qdisc replace dev "$TUN" root handle 1: htb default 1 r2q 10
+
+	"$TC" class replace dev "$TUN" parent 1: classid 1:1 htb \
+		rate "${DOWN_MBIT}mbit" ceil "${DOWN_MBIT}mbit" quantum 1500
+	"$TC" qdisc replace dev "$TUN" parent 1:1 handle 11: fq_codel
+
+	# interactive lane: drained before bulk, escapes the per-client cap
+	"$TC" class replace dev "$TUN" parent 1: classid 1:99 htb \
+		rate "${INTERACTIVE_MBIT}mbit" ceil "${DOWN_MBIT}mbit" prio 0 \
+		quantum 1500 burst 30k cburst 30k
+	"$TC" qdisc replace dev "$TUN" parent 1:99 handle 99: fq_codel
+	"$TC" filter replace dev "$TUN" parent 1: protocol ip prio 1 \
+		u32 match ip tos 0x80 0xfc flowid 1:99
+
+	npeers=$(peer_ips | wc -l)
+	[ "$npeers" -gt 0 ] || npeers=1
+	share=$((DOWN_MBIT / npeers))
+	[ "$share" -gt "$CLIENT_CEIL" ] && share=$CLIENT_CEIL
+	[ "$share" -lt 1 ] && share=1
+
+	i=2
+	peers=0
+	for ip in $(peer_ips); do
+		peers=$((peers + 1))
+		"$TC" class replace dev "$TUN" parent 1: classid "1:$i" htb \
+			rate "${share}mbit" ceil "${CLIENT_CEIL}mbit" \
+			quantum 1500 burst 20k cburst 20k
+		"$TC" qdisc replace dev "$TUN" parent "1:$i" handle "${i}1:" fq_codel
+		"$TC" filter replace dev "$TUN" parent 1: protocol ip prio 2 \
+			u32 match ip dst "$ip/32" flowid "1:$i"
+		log "peer $ip -> class 1:$i (${share}mbit / ceil ${CLIENT_CEIL}mbit)"
+		i=$((i + 1))
+	done
+	log "downloads: aggregate ${DOWN_MBIT}mbit, $peers peer classes"
+}
+
+apply() {
+	modprobe_all
+	setup_upload
+	setup_download
+	setup_local_guard
+	log "applied: upload <=${UP_MBIT}mbit (fair per client), downloads <=${DOWN_MBIT}mbit (per client ceil ${CLIENT_CEIL}mbit)"
+}
+
+ensure() {
+	want=0
+	"$IP" link show "$IFB_UP" >/dev/null 2>&1 || want=1
+	"$TC" qdisc show dev "$TUN" 2>/dev/null | grep -q 'qdisc ingress' || want=1
+	"$TC" qdisc show dev "$TUN" 2>/dev/null | grep -q 'qdisc htb 1:' || want=1
+	"$TC" qdisc show dev "$IFB_UP" 2>/dev/null | grep -q 'qdisc cake' || want=1
+	"$TC" qdisc show dev "$WAN" 2>/dev/null | grep -q 'qdisc htb 1:' || want=1
+	if [ "$want" = 1 ]; then
+		log "state missing, re-applying"
+		apply
+	else
+		# keep peer classes in sync with the panel's peer list
+		# classes = default + interactive + one per peer
+		n=$("$TC" class show dev "$TUN" 2>/dev/null | grep -c '^class htb 1:' || true)
+		p=$(peer_ips | wc -l)
+		if [ "$n" -ne $((p + 2)) ]; then
+			log "peer set changed ($p peers, $n classes), resyncing"
+			apply
+		fi
+	fi
+}
+
+off() {
+	"$TC" qdisc del dev "$TUN" ingress 2>/dev/null || true
+	"$TC" qdisc del dev "$TUN" root 2>/dev/null || true
+	"$TC" qdisc del dev "$WAN" root 2>/dev/null || true
+	"$TC" qdisc replace dev "$WAN" root fq 2>/dev/null || true
+	[ -x "$NFT" ] && "$NFT" delete table inet wanqos 2>/dev/null || true
+	"$IP" link set "$IFB_UP" down 2>/dev/null || true
+	"$IP" link del "$IFB_UP" 2>/dev/null || true
+	log "disabled"
+}
+
+status() {
+	"$TC" -s qdisc show dev "$TUN"
+	echo "---"
+	"$TC" -s class show dev "$TUN"
+	echo "---"
+	"$TC" -s qdisc show dev "$IFB_UP"
+	echo "---"
+	"$TC" -s class show dev "$WAN"
+}
+
+case ${1:-apply} in
+apply) apply ;;
+ensure) ensure ;;
+status) status ;;
+off) off ;;
+*) log "usage: $0 {apply|ensure|status|off}"; exit 2 ;;
+esac

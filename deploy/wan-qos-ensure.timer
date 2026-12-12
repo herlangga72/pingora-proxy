@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically verify wan-qos shaping is still in place
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
