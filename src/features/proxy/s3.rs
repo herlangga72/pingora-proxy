@@ -766,7 +766,19 @@ impl S3Cache {
         payload_hash: &str,
         extra_headers: &[(String, String)],
     ) -> Result<reqwest::RequestBuilder, String> {
+        self.signed_request_with_query(method, key, payload_hash, extra_headers, &[])
+    }
+
+    fn signed_request_with_query(
+        &self,
+        method: Method,
+        key: &str,
+        payload_hash: &str,
+        extra_headers: &[(String, String)],
+        query: &[(String, String)],
+    ) -> Result<reqwest::RequestBuilder, String> {
         let (url, host, path) = self.target(key)?;
+        let canonical_query = canonical_query(query);
         let (date, amz_date) = utc_now();
         let mut signed: Vec<(String, String)> = vec![
             ("host".to_string(), host),
@@ -791,8 +803,9 @@ impl S3Cache {
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>()
             .join(";");
-        let canonical_request =
-            format!("{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+        let canonical_request = format!(
+            "{method}\n{path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        );
         let string_to_sign = format!(
             "AWS4-HMAC-SHA256\n{amz_date}\n{date}/{}/s3/aws4_request\n{}",
             self.config.region,
@@ -804,6 +817,11 @@ impl S3Cache {
             "AWS4-HMAC-SHA256 Credential={}/{}/{}/s3/aws4_request, SignedHeaders={signed_headers}, Signature={signature}",
             self.config.access_key, date, self.config.region
         );
+        let url = if canonical_query.is_empty() {
+            url
+        } else {
+            format!("{url}?{canonical_query}")
+        };
         let mut request = self
             .http
             .request(method, &url)
@@ -841,22 +859,24 @@ impl S3Cache {
                 .unwrap_or_default();
             let host = format!("{host}{port}");
             if self.config.path_style {
-                Ok((
-                    format!("{scheme}://{host}/{}/{}", self.config.bucket, key),
-                    host,
-                    format!("/{}/{}", self.config.bucket, key),
-                ))
+                let path = if key.is_empty() {
+                    format!("/{}", self.config.bucket)
+                } else {
+                    format!("/{}/{}", self.config.bucket, key)
+                };
+                Ok((format!("{scheme}://{host}{path}"), host, path))
             } else {
                 let host = format!("{}.{}", self.config.bucket, host);
                 Ok((format!("{scheme}://{host}/{key}"), host, format!("/{key}")))
             }
         } else if self.config.path_style {
             let host = format!("s3.{}.amazonaws.com", self.config.region);
-            Ok((
-                format!("https://{host}/{}/{}", self.config.bucket, key),
-                host,
-                format!("/{}/{}", self.config.bucket, key),
-            ))
+            let path = if key.is_empty() {
+                format!("/{}", self.config.bucket)
+            } else {
+                format!("/{}/{}", self.config.bucket, key)
+            };
+            Ok((format!("https://{host}{path}"), host, path))
         } else {
             let host = format!(
                 "{}.s3.{}.amazonaws.com",
@@ -865,6 +885,129 @@ impl S3Cache {
             Ok((format!("https://{host}/{key}"), host, format!("/{key}")))
         }
     }
+
+    /// Delete every object under this host's prefix. Returns the count.
+    pub async fn purge_domain(&self, host: &str) -> Result<usize, String> {
+        let host = sanitize_key_part(&host.trim().to_ascii_lowercase());
+        if host.is_empty() {
+            return Ok(0);
+        }
+        let prefix = format!("{}/{host}/", self.config.prefix);
+        let mut token: Option<String> = None;
+        let mut deleted = 0;
+        loop {
+            let (keys, next) = self.list_keys(&prefix, token.as_deref()).await?;
+            for key in keys {
+                self.delete_object(&key).await?;
+                deleted += 1;
+            }
+            match next {
+                Some(next) if !next.is_empty() => token = Some(next),
+                _ => break,
+            }
+        }
+        Ok(deleted)
+    }
+
+    async fn list_keys(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), String> {
+        let mut query = vec![
+            ("list-type".to_string(), "2".to_string()),
+            ("max-keys".to_string(), "1000".to_string()),
+            ("prefix".to_string(), prefix.to_string()),
+        ];
+        if let Some(token) = token {
+            query.push(("continuation-token".to_string(), token.to_string()));
+        }
+        let request = self.signed_request_with_query(Method::GET, "", EMPTY_SHA256, &[], &query)?;
+        let response = request
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(format!(
+                "LIST {status}: {}",
+                text.chars().take(200).collect::<String>()
+            ));
+        }
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        let keys = xml_tag_values(&body, "Key");
+        let next = xml_tag_value(&body, "NextContinuationToken");
+        Ok((keys, next))
+    }
+
+    async fn delete_object(&self, key: &str) -> Result<(), String> {
+        let request = self.signed_request(Method::DELETE, key, EMPTY_SHA256, &[])?;
+        let response = request
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        Err(format!(
+            "DELETE {status}: {}",
+            text.chars().take(200).collect::<String>()
+        ))
+    }
+}
+
+/// Sorted, RFC 3986-encoded query string used by SigV4 canonical requests.
+fn canonical_query(query: &[(String, String)]) -> String {
+    let mut pairs: Vec<(String, String)> = query
+        .iter()
+        .map(|(key, value)| (uri_encode(key), uri_encode(value)))
+        .collect();
+    pairs.sort();
+    pairs
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn uri_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn xml_tag_values(body: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(end) = after.find(&close) else {
+            break;
+        };
+        let value = &after[..end];
+        if tag == "Key" || tag == "NextContinuationToken" {
+            out.push(value.to_string());
+        }
+        rest = &after[end + close.len()..];
+    }
+    out
+}
+
+fn xml_tag_value(body: &str, tag: &str) -> Option<String> {
+    xml_tag_values(body, tag).into_iter().next()
 }
 
 fn predicted_encoding(cfg: &UpstreamConfig, accept: &str) -> CachedEncoding {
@@ -1135,6 +1278,40 @@ mod tests {
             "n8n.herlangga.web.id"
         ));
         assert!(host_matches("*", "anything"));
+    }
+
+    #[test]
+    fn canonical_query_sorts_and_encodes() {
+        let query = vec![
+            ("prefix".to_string(), "pingora-cache/a.test/".to_string()),
+            ("max-keys".to_string(), "1000".to_string()),
+            ("list-type".to_string(), "2".to_string()),
+        ];
+        assert_eq!(
+            canonical_query(&query),
+            "list-type=2&max-keys=1000&prefix=pingora-cache%2Fa.test%2F"
+        );
+    }
+
+    #[test]
+    fn parses_list_objects_response() {
+        let body = r#"<ListBucketResult>
+            <Contents><Key>pingora-cache/a.test/one/identity</Key></Contents>
+            <Contents><Key>pingora-cache/a.test/two/gzip</Key></Contents>
+            <IsTruncated>true</IsTruncated>
+            <NextContinuationToken>tok+en=</NextContinuationToken>
+        </ListBucketResult>"#;
+        assert_eq!(
+            xml_tag_values(body, "Key"),
+            vec![
+                "pingora-cache/a.test/one/identity".to_string(),
+                "pingora-cache/a.test/two/gzip".to_string()
+            ]
+        );
+        assert_eq!(
+            xml_tag_value(body, "NextContinuationToken").as_deref(),
+            Some("tok+en=")
+        );
     }
 
     #[test]

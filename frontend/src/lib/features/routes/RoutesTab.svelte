@@ -101,6 +101,25 @@
       toast(`Re-probing ${host} on next request`);
     }
   }
+
+  async function purgeCache(host) {
+    const res = await fetch('/api/cache/purge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host })
+    });
+    if (!res.ok) {
+      toast(await res.text());
+      return;
+    }
+    const result = await res.json();
+    const total = (result.memory_purged ?? 0) + (result.s3_purged ?? 0);
+    toast(
+      result.s3_error
+        ? `Purged ${result.memory_purged ?? 0} memory entries; S3: ${result.s3_error}`
+        : `Purged ${total} cached entries for ${host}`
+    );
+  }
 </script>
 
 <div class="card">
@@ -144,6 +163,9 @@
             {/if}
           </td>
           <td class="right">
+            {#if mode !== 'static'}
+              <button onclick={(e) => { e.stopPropagation(); purgeCache(h); }} class="btn ghost">Purge cache</button>
+            {/if}
             <button onclick={(e) => { e.stopPropagation(); reprobe(h); }} class="btn ghost">Re-probe</button>
             <button onclick={(e) => { e.stopPropagation(); delRoute(h); }} class="btn danger">Delete</button>
           </td>

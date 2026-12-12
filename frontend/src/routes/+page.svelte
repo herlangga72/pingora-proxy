@@ -66,14 +66,40 @@
   function openNodeTool(tool, target) {
     if (tool === 'docker') dockerTarget = target;
     if (tool === 'terminal') terminalTarget = target;
-    activeTab = tool;
+    go(tool);
+  }
+
+  function tabFromHash() {
+    const id = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
+    return features.some((feature) => feature.id === id) ? id : null;
+  }
+
+  function go(tab) {
+    activeTab = tab;
+    const hash = `#${tab}`;
+    if (location.hash !== hash) history.pushState(null, '', hash);
   }
 
   function selectTab(tab) {
     if (tab === 'docker') dockerTarget = '';
     if (tab === 'terminal') terminalTarget = '';
-    activeTab = tab;
+    go(tab);
   }
+
+  onMount(() => {
+    const initial = tabFromHash();
+    if (initial) activeTab = initial;
+    const sync = () => {
+      const tab = tabFromHash();
+      if (tab && tab !== activeTab) activeTab = tab;
+    };
+    window.addEventListener('popstate', sync);
+    window.addEventListener('hashchange', sync);
+    return () => {
+      window.removeEventListener('popstate', sync);
+      window.removeEventListener('hashchange', sync);
+    };
+  });
 
   onMount(async () => {
     loadPeers();

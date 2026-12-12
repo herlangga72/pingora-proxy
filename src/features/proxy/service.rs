@@ -1009,6 +1009,7 @@ impl ProxyHttp for BastionProxy {
                 &self.routes_path,
                 self.db.as_deref(),
                 &self.s3,
+                &self.cache,
                 &self.oauth,
                 &self.http_client,
                 &self.nodes,

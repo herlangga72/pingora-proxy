@@ -224,6 +224,7 @@ pub async fn handle_admin(
     routes_path: &Path,
     db: Option<&crate::core::store::Db>,
     s3: &ArcSwapOption<S3Cache>,
+    response_cache: &cache::ResponseCache,
     oauth: &OAuthConfig,
     http_client: &reqwest::Client,
     nodes: &NodeRegistry,
@@ -791,6 +792,51 @@ pub async fn handle_admin(
             "stats": s3.load_full().map(|cache| cache.stats()).unwrap_or_default(),
         });
         return send_response(session, 200, "application/json", response.to_string(), &[]).await;
+    }
+
+    if path == "/api/cache/purge" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let host = serde_json::from_slice::<serde_json::Value>(&body_buf)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("host")
+                    .and_then(|host| host.as_str())
+                    .map(str::trim)
+                    .filter(|host| !host.is_empty())
+                    .map(str::to_string)
+            });
+        let Some(host) = host else {
+            return send_response(session, 400, "text/plain", "host is required", &[]).await;
+        };
+        let memory_purged = response_cache.purge_domain(&host);
+        let mut s3_purged = 0usize;
+        let mut s3_error = None;
+        if let Some(s3_cache) = s3.load_full() {
+            match s3_cache.purge_domain(&host).await {
+                Ok(count) => s3_purged = count,
+                Err(error) => {
+                    log::warn!("S3 purge failed for {host}: {error}");
+                    s3_error = Some(error);
+                }
+            }
+        }
+        let response = serde_json::json!({
+            "ok": s3_error.is_none(),
+            "memory_purged": memory_purged,
+            "s3_purged": s3_purged,
+            "s3_error": s3_error,
+        });
+        return send_response(
+            session,
+            200,
+            "application/json",
+            response.to_string(),
+            &[("Cache-Control", "no-store")],
+        )
+        .await;
     }
 
     if path == "/api/routes" && method == "GET" {

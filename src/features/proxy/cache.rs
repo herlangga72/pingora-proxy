@@ -342,6 +342,40 @@ impl ResponseCache {
             bytes,
         }
     }
+
+    /// Drop every cached response for one host and forget its negative-cache
+    /// hints so the next request is fetched fresh. Returns the entry count.
+    pub fn purge_domain(&self, host: &str) -> usize {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return 0;
+        }
+        let prefix = format!("{host}\u{1f}");
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let stale: Vec<String> = inner
+            .map
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let mut purged = 0;
+        for key in stale {
+            if let Some(removed) = inner.map.remove(&key) {
+                inner.total = inner.total.saturating_sub(removed.body.len());
+                inner.lru.remove(&removed.last_used);
+                purged += 1;
+            }
+        }
+        if purged > 0 {
+            if let Ok(mut negative) = self.negative.write() {
+                negative.clear();
+            }
+        }
+        purged
+    }
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
@@ -871,5 +905,36 @@ mod tests {
             .lookup("example.test", "/c", "identity", &[], true)
             .is_some());
         assert_eq!(cache.stats().evictions, 1);
+    }
+
+    #[test]
+    fn purges_only_the_requested_domain() {
+        let cache = test_cache();
+        let candidate = |host: &str, uri: &str| CacheCandidate {
+            host: host.into(),
+            uri: uri.into(),
+            encoding: CachedEncoding::Identity,
+            status: 200,
+            headers: vec![],
+            ttl: Duration::from_secs(60),
+            body: BytesMut::from(&b"body"[..]),
+            max_object: 1024,
+        };
+        cache.mark_uncacheable("a.test", "/negated");
+        assert!(!cache.should_attempt("a.test", "/negated"));
+        cache.store(candidate("a.test", "/one"));
+        cache.store(candidate("a.test", "/two"));
+        cache.store(candidate("b.test", "/one"));
+
+        assert_eq!(cache.purge_domain("A.TEST"), 2);
+        assert!(cache.should_attempt("a.test", "/negated"));
+        assert!(cache
+            .lookup("a.test", "/one", "identity", &[], true)
+            .is_none());
+        assert!(cache
+            .lookup("b.test", "/one", "identity", &[], true)
+            .is_some());
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(cache.purge_domain("missing.test"), 0);
     }
 }
