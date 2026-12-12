@@ -181,7 +181,9 @@ and backup. Environment variables are not used.
 ```
 
 Saving the section validates it and swaps the live cache without a restart.
-The request path is memory cache, then S3, then origin. Only responses that
+Keep the bucket private: the proxy signs every request, and cached objects are
+only responses the origin already marked as shared-cacheable. The request path
+is memory cache, then S3, then origin. Only responses that
 already pass the cache policy are uploaded. Each content encoding is stored as
 a separate object. Uploads run asynchronously and never delay the client
 response. A short negative cache prevents a cold asset from causing an S3
