@@ -187,12 +187,17 @@ and backup. Environment variables are not used.
 
 Saving the section validates it and swaps the live cache without a restart.
 Keep the bucket private: the proxy signs every upload, and cached objects are
-only responses the origin already marked as shared-cacheable. The request path
-is memory cache, then the L2 object, then origin. Only responses that already
-pass the cache policy are uploaded. Each content encoding is stored as a
-separate object. Uploads run asynchronously and never delay the client
-response. A short negative cache prevents a cold asset from causing an S3
-request storm. L2 hits are promoted into the in-memory cache.
+only responses the origin already marked as shared-cacheable. S3-selected hosts
+skip the memory cache and are served from the L2 object (or origin on a miss),
+which keeps large assets out of RAM. Only responses that already pass the cache
+policy are uploaded. Each content encoding is stored as a separate object.
+Uploads run asynchronously and never delay the client response. A short
+negative cache prevents a cold asset from causing an S3 request storm.
+
+Each route row has a **Purge cache** button. It drops the host's memory entries
+and deletes its S3 objects under `prefix/<host>/`; the cache credentials
+therefore need `s3:DeleteObject` and `s3:ListBucket`. When `cdn_base_url` is
+set, CloudFront can keep serving a purged object until its edge TTL expires.
 
 Set `cdn_base_url` to a CloudFront distribution whose origin is this bucket.
 The proxy then reads L2 objects from CloudFront instead of S3, so S3 egress
@@ -243,7 +248,7 @@ Minimum IAM policy for the cache prefix:
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
       "Resource": "arn:aws:s3:::my-proxy-cache/pingora-cache/*"
     },
     {
