@@ -3,22 +3,40 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Append-only, day-rotated connection log. The connection id is an opaque
 /// hash used only as a lookup key in these private logs; it is never returned
 /// to clients.
+///
+/// Writes are handed to a single background thread over a bounded channel.
+/// The request path never touches the log file, which keeps logging latency
+/// predictable under load and lets the writer batch many entries into one
+/// `write` syscall.
 pub struct ConnectionLogger {
-    dir: PathBuf,
-    retention_days: u64,
     node: String,
-    current: Mutex<Option<(String, File)>>,
+    tx: Option<SyncSender<serde_json::Value>>,
+    sample: u64,
+    counter: AtomicU64,
+    dropped: AtomicU64,
 }
 
 impl ConnectionLogger {
     pub fn from_env() -> Self {
+        let node = std::env::var("NODE_NAME")
+            .or_else(|_| std::env::var("NODE_WG_IP"))
+            .unwrap_or_else(|_| "control".to_string());
+        let sample = std::env::var("CONNECTION_LOG_SAMPLE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let disabled = std::env::var("CONNECTION_LOG_DISABLED")
+            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         let dir = std::env::var("CONNECTION_LOG_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/var/log/pingora-proxy"));
@@ -27,28 +45,52 @@ impl ConnectionLogger {
             .and_then(|v| v.parse().ok())
             .unwrap_or(7)
             .max(1);
-        let node = std::env::var("NODE_NAME")
-            .or_else(|_| std::env::var("NODE_WG_IP"))
-            .unwrap_or_else(|_| "control".to_string());
-        let logger = Self {
-            dir,
-            retention_days,
-            node,
-            current: Mutex::new(None),
-        };
-        if let Err(err) = fs::create_dir_all(&logger.dir) {
+        let queue = std::env::var("CONNECTION_LOG_QUEUE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8192)
+            .max(128);
+
+        let tx = if disabled {
+            None
+        } else if let Err(err) = fs::create_dir_all(&dir) {
             eprintln!(
                 "connection log disabled: cannot create {}: {}",
-                logger.dir.display(),
+                dir.display(),
                 err
             );
+            None
+        } else {
+            purge_dir(&dir, retention_days);
+            let (tx, rx) = mpsc::sync_channel(queue);
+            let writer_dir = dir.clone();
+            match std::thread::Builder::new()
+                .name("pingora-connlog".to_string())
+                .spawn(move || writer_loop(writer_dir, retention_days, rx))
+            {
+                Ok(_) => Some(tx),
+                Err(err) => {
+                    eprintln!("connection log disabled: cannot start writer: {err}");
+                    None
+                }
+            }
+        };
+
+        Self {
+            node,
+            tx,
+            sample,
+            counter: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
         }
-        logger.purge();
-        logger
     }
 
     pub fn node(&self) -> &str {
         &self.node
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Opaque, non-reversible lookup key. A random nonce prevents correlation
@@ -69,81 +111,125 @@ impl ConnectionLogger {
         hex::encode(&h.finalize()[..16])
     }
 
-    pub fn write(&self, entry: &serde_json::Value) {
-        let now = unix_secs();
-        let day = utc_day(now);
-        let mut rotated = false;
-        {
-            let Ok(mut guard) = self.current.lock() else {
+    /// Enqueue without blocking the request path. If the writer cannot keep
+    /// up, the entry is dropped and counted instead of adding latency.
+    pub fn write(&self, entry: serde_json::Value) {
+        if self.sample > 1 {
+            let counter = self.counter.fetch_add(1, Ordering::Relaxed);
+            if !counter.is_multiple_of(self.sample) {
                 return;
-            };
-            let need_open = guard
-                .as_ref()
-                .map(|(current_day, _)| current_day != &day)
-                .unwrap_or(true);
-            if need_open {
-                let path = self.dir.join(format!("connections-{day}.log"));
-                match OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .open(&path)
-                {
-                    Ok(file) => {
-                        *guard = Some((day.clone(), file));
-                        rotated = true;
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "connection log write failed for {}: {}",
-                            path.display(),
-                            err
-                        );
-                        return;
-                    }
-                }
             }
         }
-        if rotated {
-            self.purge();
-        }
-        let Ok(mut guard) = self.current.lock() else {
+        let Some(tx) = self.tx.as_ref() else {
             return;
         };
-        if let Some((_, file)) = guard.as_mut() {
-            if let Ok(line) = serde_json::to_string(entry) {
-                let _ = writeln!(file, "{line}");
-                let _ = file.flush();
+        match tx.try_send(entry) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
+}
 
-    fn purge(&self) {
-        let now = unix_secs();
-        let cutoff = now.saturating_sub(self.retention_days.saturating_mul(86400));
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return;
+fn writer_loop(dir: PathBuf, retention_days: u64, rx: mpsc::Receiver<serde_json::Value>) {
+    let mut current: Option<(String, File)> = None;
+    let mut buffer: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut last_flush = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(value) => {
+                let day = utc_day(unix_secs());
+                if current
+                    .as_ref()
+                    .map(|(current_day, _)| current_day != &day)
+                    .unwrap_or(true)
+                {
+                    flush_buffer(&mut current, &mut buffer);
+                    current = open_day(&dir, &day);
+                    if current.is_some() {
+                        purge_dir(&dir, retention_days);
+                    }
+                }
+                if serde_json::to_writer(&mut buffer, &value).is_ok() {
+                    buffer.push(b'\n');
+                }
+                if buffer.len() >= 64 * 1024 || last_flush.elapsed() >= Duration::from_millis(200) {
+                    flush_buffer(&mut current, &mut buffer);
+                    last_flush = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if !buffer.is_empty() {
+                    flush_buffer(&mut current, &mut buffer);
+                    last_flush = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                flush_buffer(&mut current, &mut buffer);
+                break;
+            }
+        }
+    }
+}
+
+fn open_day(dir: &Path, day: &str) -> Option<(String, File)> {
+    let path = dir.join(format!("connections-{day}.log"));
+    match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(file) => Some((day.to_string(), file)),
+        Err(err) => {
+            eprintln!(
+                "connection log write failed for {}: {}",
+                path.display(),
+                err
+            );
+            None
+        }
+    }
+}
+
+fn flush_buffer(current: &mut Option<(String, File)>, buffer: &mut Vec<u8>) {
+    if buffer.is_empty() {
+        return;
+    }
+    if let Some((_, file)) = current.as_mut() {
+        if file.write_all(buffer).is_ok() {
+            let _ = file.flush();
+        }
+    }
+    buffer.clear();
+}
+
+fn purge_dir(dir: &Path, retention_days: u64) {
+    let now = unix_secs();
+    let cutoff = now.saturating_sub(retention_days.saturating_mul(86400));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("connections-") || !name.ends_with(".log") {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(now);
-            if modified < cutoff {
-                let _ = fs::remove_file(&path);
-            }
+        if !name.starts_with("connections-") || !name.ends_with(".log") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(now);
+        if modified < cutoff {
+            let _ = fs::remove_file(&path);
         }
     }
 }

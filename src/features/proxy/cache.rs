@@ -1,0 +1,669 @@
+use bytes::{Bytes, BytesMut};
+use http::{HeaderMap, HeaderName};
+use rustc_hash::FxHashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CachedEncoding {
+    Zstd,
+    Gzip,
+    Deflate,
+    Brotli,
+    Identity,
+}
+
+impl CachedEncoding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Gzip => "gzip",
+            Self::Deflate => "deflate",
+            Self::Brotli => "br",
+            Self::Identity => "identity",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "zstd" => Some(Self::Zstd),
+            "gzip" | "x-gzip" => Some(Self::Gzip),
+            "deflate" => Some(Self::Deflate),
+            "br" | "brotli" => Some(Self::Brotli),
+            "" | "identity" => Some(Self::Identity),
+            _ => None,
+        }
+    }
+
+    /// A response with `Content-Encoding: gzip, br` is not a single
+    /// representation we know how to key, so reject it.
+    pub fn from_header(value: &str) -> Option<Self> {
+        if value.contains(',') {
+            return None;
+        }
+        Self::parse(value)
+    }
+}
+
+#[derive(Clone)]
+pub struct CachedResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Bytes,
+    pub stored_at: Instant,
+    expires_at: Instant,
+    last_used: Instant,
+}
+
+impl CachedResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+pub struct CacheCandidate {
+    pub host: String,
+    pub uri: String,
+    pub encoding: CachedEncoding,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub ttl: Duration,
+    pub body: BytesMut,
+    pub max_object: usize,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+struct Inner {
+    map: FxHashMap<String, CachedResponse>,
+    total: usize,
+}
+
+pub struct ResponseCache {
+    enabled: bool,
+    max_bytes: usize,
+    max_object_bytes: usize,
+    max_ttl: Duration,
+    inner: Mutex<Inner>,
+    negative: RwLock<FxHashMap<u64, Instant>>,
+    negative_ttl: Duration,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl ResponseCache {
+    pub fn from_env() -> Self {
+        let enabled = std::env::var("CACHE_ENABLED")
+            .map(|v| !matches!(v.as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+        let max_bytes = env_usize("CACHE_MAX_BYTES", 32 * 1024 * 1024).max(1024 * 1024);
+        let max_object_bytes =
+            env_usize("CACHE_MAX_OBJECT_BYTES", 2 * 1024 * 1024).clamp(1024, max_bytes);
+        let max_ttl =
+            Duration::from_secs(env_usize("CACHE_MAX_TTL_SECS", 86_400).clamp(1, 86_400) as u64);
+        let negative_ttl =
+            Duration::from_secs(env_usize("CACHE_NEGATIVE_TTL_SECS", 60).clamp(1, 3600) as u64);
+        Self {
+            enabled,
+            max_bytes,
+            max_object_bytes,
+            max_ttl,
+            inner: Mutex::new(Inner {
+                map: FxHashMap::default(),
+                total: 0,
+            }),
+            negative: RwLock::new(FxHashMap::default()),
+            negative_ttl,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn max_object_bytes(&self) -> usize {
+        self.max_object_bytes
+    }
+
+    /// Cheap guard for URLs the origin has already proven uncacheable. This
+    /// keeps the full lookup (encoding negotiation and key construction) off
+    /// the hot path for pages without Cache-Control.
+    pub fn should_attempt(&self, host: &str, uri: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let key = url_hash(host, uri);
+        let now = Instant::now();
+        let negative = match self.negative.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        !matches!(negative.get(&key), Some(until) if *until > now)
+    }
+
+    pub fn mark_uncacheable(&self, host: &str, uri: &str) {
+        if !self.enabled {
+            return;
+        }
+        let key = url_hash(host, uri);
+        let now = Instant::now();
+        let mut negative = match self.negative.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if negative.len() >= 8192 {
+            negative.retain(|_, until| *until > now);
+            if negative.len() >= 8192 {
+                negative.clear();
+            }
+        }
+        negative.insert(key, now + self.negative_ttl);
+    }
+
+    pub fn lookup(
+        &self,
+        host: &str,
+        uri: &str,
+        accept: &str,
+        configured: &[String],
+        gzip: bool,
+    ) -> Option<CachedResponse> {
+        if !self.enabled {
+            return None;
+        }
+        let now = Instant::now();
+        let candidates = candidate_encodings(configured, gzip, accept);
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for encoding in candidates {
+            let key = cache_key(host, uri, encoding);
+            let expired = inner
+                .map
+                .get(&key)
+                .map(|entry| entry.expires_at <= now)
+                .unwrap_or(false);
+            if expired {
+                if let Some(removed) = inner.map.remove(&key) {
+                    inner.total = inner.total.saturating_sub(removed.body.len());
+                }
+                continue;
+            }
+            if let Some(entry) = inner.map.get_mut(&key) {
+                entry.last_used = now;
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(entry.clone());
+            }
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    pub fn store(&self, candidate: CacheCandidate) {
+        if !self.enabled || candidate.body.len() > self.max_object_bytes {
+            return;
+        }
+        let ttl = candidate.ttl.min(self.max_ttl);
+        if ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let key = cache_key(&candidate.host, &candidate.uri, candidate.encoding);
+        if let Ok(mut negative) = self.negative.write() {
+            negative.remove(&url_hash(&candidate.host, &candidate.uri));
+        }
+        let entry = CachedResponse {
+            status: candidate.status,
+            headers: candidate.headers,
+            body: candidate.body.freeze(),
+            stored_at: now,
+            expires_at: now + ttl,
+            last_used: now,
+        };
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let body_len = entry.body.len();
+        let replaced = inner.map.insert(key, entry);
+        if let Some(old) = replaced {
+            inner.total = inner.total.saturating_sub(old.body.len());
+        }
+        inner.total = inner.total.saturating_add(body_len);
+        while inner.total > self.max_bytes && inner.map.len() > 1 {
+            let Some(oldest) = inner
+                .map
+                .iter()
+                .min_by_key(|(_, value)| value.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = inner.map.remove(&oldest) {
+                inner.total = inner.total.saturating_sub(removed.body.len());
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let (entries, bytes) = match self.inner.lock() {
+            Ok(guard) => (guard.map.len(), guard.total),
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                (guard.map.len(), guard.total)
+            }
+        };
+        CacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            entries,
+            bytes,
+        }
+    }
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn url_hash(host: &str, uri: &str) -> u64 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    host.hash(&mut hasher);
+    uri.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn cache_key(host: &str, uri: &str, encoding: CachedEncoding) -> String {
+    format!("{host}\u{1f}{uri}\u{1f}{}", encoding.as_str())
+}
+
+fn candidate_encodings(configured: &[String], gzip: bool, accept: &str) -> Vec<CachedEncoding> {
+    let mut out: Vec<CachedEncoding> = Vec::with_capacity(5);
+    for item in configured {
+        if let Some(encoding) = CachedEncoding::parse(item) {
+            if encoding != CachedEncoding::Identity && !out.contains(&encoding) {
+                out.push(encoding);
+            }
+        }
+    }
+    if out.is_empty() && gzip && !out.contains(&CachedEncoding::Gzip) {
+        out.push(CachedEncoding::Gzip);
+    }
+    for encoding in [
+        CachedEncoding::Zstd,
+        CachedEncoding::Brotli,
+        CachedEncoding::Gzip,
+        CachedEncoding::Deflate,
+    ] {
+        if !out.contains(&encoding) {
+            out.push(encoding);
+        }
+    }
+    out.retain(|encoding| client_accepts(accept, *encoding));
+    if accepts_identity(accept) {
+        out.push(CachedEncoding::Identity);
+    }
+    out
+}
+
+fn client_accepts(accept: &str, encoding: CachedEncoding) -> bool {
+    q_value(accept, encoding.as_str()).is_some()
+}
+
+fn q_value(accept: &str, target: &str) -> Option<f32> {
+    let mut wildcard: Option<f32> = None;
+    for part in accept.split(',') {
+        let mut bits = part.trim().split(';');
+        let name = bits.next().unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut q = 1.0f32;
+        for param in bits {
+            if let Some(value) = param.trim().strip_prefix("q=") {
+                q = value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+            }
+        }
+        if name.eq_ignore_ascii_case(target) {
+            return (q > 0.0).then_some(q);
+        }
+        if name == "*" {
+            wildcard = Some(wildcard.map_or(q, |old: f32| old.max(q)));
+        }
+    }
+    wildcard.filter(|q| *q > 0.0)
+}
+
+/// RFC 9110: identity is acceptable unless it is explicitly excluded, either
+/// with `identity;q=0` or `*;q=0` and no identity override.
+pub fn accepts_identity(accept: &str) -> bool {
+    if accept.trim().is_empty() {
+        return true;
+    }
+    let mut identity: Option<f32> = None;
+    let mut wildcard: Option<f32> = None;
+    for part in accept.split(',') {
+        let mut bits = part.trim().split(';');
+        let name = bits.next().unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut q = 1.0f32;
+        for param in bits {
+            if let Some(value) = param.trim().strip_prefix("q=") {
+                q = value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+            }
+        }
+        if name.eq_ignore_ascii_case("identity") {
+            identity = Some(q);
+        } else if name == "*" {
+            wildcard = Some(wildcard.map_or(q, |old: f32| old.max(q)));
+        }
+    }
+    match identity {
+        Some(q) => q > 0.0,
+        None => wildcard.map(|q| q > 0.0).unwrap_or(true),
+    }
+}
+
+/// Shared-cache request eligibility. Authorization is handled at response time
+/// because a `public` response may still be stored for an authorized request.
+pub fn request_allows_cache(headers: &HeaderMap) -> bool {
+    if headers.contains_key("range") || headers.contains_key("upgrade") {
+        return false;
+    }
+    if let Some(value) = headers.get("pragma").and_then(|v| v.to_str().ok()) {
+        if value.to_ascii_lowercase().contains("no-cache") {
+            return false;
+        }
+    }
+    if let Some(value) = headers.get("cache-control").and_then(|v| v.to_str().ok()) {
+        let value = value.to_ascii_lowercase();
+        if value.contains("no-store") || value.contains("no-cache") {
+            return false;
+        }
+    }
+    if let Some(value) = headers.get("accept").and_then(|v| v.to_str().ok()) {
+        if value.to_ascii_lowercase().contains("text/event-stream") {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Default)]
+struct Directives {
+    public: bool,
+    s_maxage: Option<u64>,
+    max_age: Option<u64>,
+    exclude: bool,
+}
+
+fn directives(headers: &HeaderMap) -> Directives {
+    let mut out = Directives::default();
+    for value in headers.get_all("cache-control").iter() {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for part in value.split(',') {
+            let mut bits = part.trim().splitn(2, '=');
+            let name = bits.next().unwrap_or("").trim().to_ascii_lowercase();
+            let raw = bits.next().unwrap_or("").trim().trim_matches('"');
+            match name.as_str() {
+                "no-store" | "no-cache" | "private" => out.exclude = true,
+                "public" => out.public = true,
+                "s-maxage" => out.s_maxage = raw.parse().ok(),
+                "max-age" => out.max_age = raw.parse().ok(),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// True when the origin explicitly set a positive max-age or s-maxage.
+pub fn has_explicit_ttl(headers: &HeaderMap) -> bool {
+    let parsed = directives(headers);
+    parsed
+        .s_maxage
+        .or(parsed.max_age)
+        .map(|ttl| ttl > 0)
+        .unwrap_or(false)
+}
+
+/// Returns a TTL only for responses that are safe to serve to another client.
+pub fn response_policy(
+    request_headers: &HeaderMap,
+    response_headers: &HeaderMap,
+    status: u16,
+    method: &str,
+) -> Option<Duration> {
+    if method != "GET" || status != 200 {
+        return None;
+    }
+    if response_headers.contains_key("set-cookie") {
+        return None;
+    }
+    if !vary_allows_shared_cache(response_headers) {
+        return None;
+    }
+    if let Some(content_type) = response_headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+    {
+        if content_type
+            .to_ascii_lowercase()
+            .starts_with("text/event-stream")
+        {
+            return None;
+        }
+    }
+    let parsed = directives(response_headers);
+    if parsed.exclude {
+        return None;
+    }
+    let ttl = parsed.s_maxage.or(parsed.max_age)?;
+    if ttl == 0 {
+        return None;
+    }
+    let authorized =
+        request_headers.contains_key("authorization") || request_headers.contains_key("cookie");
+    if authorized && !(parsed.public || parsed.s_maxage.is_some()) {
+        return None;
+    }
+    Some(Duration::from_secs(ttl))
+}
+
+/// Weak and strong validators compare by opaque tag, so `W/"x"` matches
+/// `"x"` for conditional requests.
+pub fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let etag = etag.strip_prefix("W/").unwrap_or(etag);
+    if_none_match.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+    })
+}
+
+/// A shared cache can only key on Accept-Encoding. Any other Vary dimension
+/// makes the entry unsafe to reuse for a different request.
+pub fn vary_allows_shared_cache(headers: &HeaderMap) -> bool {
+    for value in headers.get_all("vary").iter() {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if !part.eq_ignore_ascii_case("accept-encoding") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn store_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, value) in headers.iter() {
+        if skip_header(name) {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            out.push((name.as_str().to_string(), value.to_string()));
+        }
+    }
+    out
+}
+
+fn skip_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "set-cookie"
+            | "content-length"
+            | "date"
+            | "age"
+            | "x-cache"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn parses_single_encodings_and_rejects_stacks() {
+        assert_eq!(
+            CachedEncoding::from_header("zstd"),
+            Some(CachedEncoding::Zstd)
+        );
+        assert_eq!(
+            CachedEncoding::from_header(""),
+            Some(CachedEncoding::Identity)
+        );
+        assert_eq!(CachedEncoding::from_header("gzip, br"), None);
+    }
+
+    #[test]
+    fn identity_is_acceptable_by_default() {
+        assert!(accepts_identity(""));
+        assert!(accepts_identity("gzip"));
+        assert!(accepts_identity("*"));
+        assert!(!accepts_identity("identity;q=0"));
+        assert!(!accepts_identity("*;q=0"));
+        assert!(accepts_identity("*;q=0, identity;q=1"));
+    }
+
+    #[test]
+    fn public_max_age_is_cacheable() {
+        let resp = headers(&[
+            ("cache-control", "public, max-age=600"),
+            ("content-type", "text/html"),
+        ]);
+        let req = headers(&[("accept-encoding", "zstd")]);
+        assert_eq!(
+            response_policy(&req, &resp, 200, "GET"),
+            Some(Duration::from_secs(600))
+        );
+    }
+
+    #[test]
+    fn private_and_cookie_responses_are_not_cacheable() {
+        let req = headers(&[]);
+        let private = headers(&[("cache-control", "private, max-age=600")]);
+        assert!(response_policy(&req, &private, 200, "GET").is_none());
+        let cookie = headers(&[
+            ("cache-control", "public, max-age=600"),
+            ("set-cookie", "a=b"),
+        ]);
+        assert!(response_policy(&req, &cookie, 200, "GET").is_none());
+        let vary = headers(&[("cache-control", "public, max-age=600"), ("vary", "cookie")]);
+        assert!(response_policy(&req, &vary, 200, "GET").is_none());
+    }
+
+    #[test]
+    fn authorized_requests_need_public_or_s_maxage() {
+        let req = headers(&[("authorization", "Bearer x")]);
+        let plain = headers(&[("cache-control", "max-age=600")]);
+        assert!(response_policy(&req, &plain, 200, "GET").is_none());
+        let public = headers(&[("cache-control", "public, max-age=600")]);
+        assert!(response_policy(&req, &public, 200, "GET").is_some());
+        let shared = headers(&[("cache-control", "s-maxage=600")]);
+        assert!(response_policy(&req, &shared, 200, "GET").is_some());
+    }
+
+    #[test]
+    fn stored_entries_expire_and_can_be_keyed_by_encoding() {
+        let cache = ResponseCache::from_env();
+        let candidate = CacheCandidate {
+            host: "example.test".into(),
+            uri: "/a.js".into(),
+            encoding: CachedEncoding::Zstd,
+            status: 200,
+            headers: vec![("content-encoding".into(), "zstd".into())],
+            ttl: Duration::from_secs(60),
+            body: BytesMut::from(&b"hello"[..]),
+            max_object: 1024,
+        };
+        cache.store(candidate);
+        let hit = cache
+            .lookup("example.test", "/a.js", "zstd", &["zstd".into()], false)
+            .expect("cache hit");
+        assert_eq!(hit.body, Bytes::from_static(b"hello"));
+        assert!(cache
+            .lookup("example.test", "/a.js", "gzip", &["zstd".into()], false)
+            .is_none());
+    }
+
+    #[test]
+    fn negative_cache_skips_only_the_marked_url() {
+        let cache = ResponseCache::from_env();
+        assert!(cache.should_attempt("example.test", "/"));
+        cache.mark_uncacheable("example.test", "/");
+        assert!(!cache.should_attempt("example.test", "/"));
+        assert!(cache.should_attempt("example.test", "/other"));
+        assert!(cache.should_attempt("other.test", "/"));
+    }
+}

@@ -365,6 +365,7 @@ impl NodeRegistry {
         self.inner.lock().ok()?.nodes.get(id).cloned()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
         id: &str,

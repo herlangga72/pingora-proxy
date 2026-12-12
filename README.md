@@ -51,7 +51,16 @@ flowchart LR
   block lists, request body limits, and rate-limit storage.
 - gzip, deflate, Brotli, and Zstandard compression for proxied and static
   responses.
-- Private, day-rotated JSONL request logs with hashed connection ids.
+- In-memory shared response cache for `GET`/`HEAD` responses with an explicit
+  `Cache-Control: max-age` or `s-maxage`. Keys include host, path, query, and
+  negotiated content encoding. `Set-Cookie`, `private`, `no-store`,
+  `no-cache`, `Vary` other than `Accept-Encoding`, and authenticated requests
+  without `public`/`s-maxage` are never cached. URLs that prove uncacheable are
+  remembered briefly so the hot path does not pay for a lookup on every hit.
+- `ETag`/`304` revalidation and long-lived cache headers for static files and
+  content-hashed control-panel assets.
+- Private, day-rotated JSONL request logs with hashed connection ids, written
+  by a bounded background writer so the request path never touches disk.
 
 ### Control plane
 - SQLite store in WAL mode for routes, users, nodes, certificates, and
@@ -127,6 +136,19 @@ Start the service:
 
 ```bash
 sudo systemctl enable --now pingora-proxy
+```
+
+Optional cache and request-log tuning:
+
+```ini
+CACHE_ENABLED=1
+CACHE_MAX_BYTES=33554432
+CACHE_MAX_OBJECT_BYTES=2097152
+CACHE_MAX_TTL_SECS=86400
+CACHE_NEGATIVE_TTL_SECS=60
+CONNECTION_LOG_QUEUE=8192
+# CONNECTION_LOG_DISABLED=1
+# CONNECTION_LOG_SAMPLE=10
 ```
 
 ### Add a node

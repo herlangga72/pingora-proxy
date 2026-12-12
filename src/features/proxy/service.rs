@@ -1,10 +1,13 @@
-use crate::features::admin::api::{handle_admin, send_response};
-use crate::features::proxy::compress::{self, Encoder};
 use crate::core::config::{
     load_or_default_routes, load_or_default_users, LbState, LoadBalanceMode, OAuthConfig,
     UpstreamConfig, UpstreamStatus,
 };
+use crate::features::admin::api::{handle_admin, send_response};
 use crate::features::nodes::registry::NodeRegistry;
+use crate::features::proxy::cache::{
+    self, CacheCandidate, CachedEncoding, CachedResponse, ResponseCache,
+};
+use crate::features::proxy::compress::{self, Encoder};
 use crate::features::proxy::obs::{unix_secs, ConnectionLogger};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -16,6 +19,7 @@ use pingora::proxy::{ProxyHttp, Session};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -31,6 +35,18 @@ fn tfo_enabled() -> bool {
             .map(|v| v > 0)
             .unwrap_or(true)
     })
+}
+
+/// HTTP host matching is case-insensitive and ignores a trailing root dot.
+/// Normalizing once also gives cache keys a canonical form.
+fn host_key(host: &str) -> Cow<'_, str> {
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.trim_end_matches('.');
+    if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
 }
 
 fn next_rand(state: &AtomicU64) -> u64 {
@@ -98,6 +114,13 @@ pub struct ProxyCtx {
     body_sample: Vec<u8>,
     compressor: Option<Encoder>,
     decoder: Option<compress::Decoder>,
+    cache_request: Option<CacheRequest>,
+    cache_candidate: Option<CacheCandidate>,
+}
+
+struct CacheRequest {
+    host: String,
+    uri: String,
 }
 
 struct TraceInfo {
@@ -204,6 +227,23 @@ async fn resolve_static_path(root: &str, req_path: &str) -> Option<PathBuf> {
     Some(resolved)
 }
 
+fn static_cache_control(path: &Path) -> &'static str {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name.ends_with(".html") {
+        "no-cache"
+    } else if path
+        .components()
+        .any(|component| component.as_os_str() == "immutable")
+    {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    }
+}
+
 async fn serve_static(
     session: &mut Session,
     root: &str,
@@ -243,13 +283,39 @@ async fn serve_static(
     let content_type = mime_guess::from_path(&file_path)
         .first_or_octet_stream()
         .to_string();
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let etag = format!("\"{:x}-{:x}\"", modified, meta.len());
+    let cache_control = static_cache_control(&file_path);
+    let compressible = meta.len() >= 512 && compress::is_compressible(&content_type);
+    if let Some(if_none_match) = session
+        .req_header()
+        .headers
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+    {
+        if cache::etag_matches(if_none_match, &etag) {
+            let mut resp = ResponseHeader::build(304, None)?;
+            resp.insert_header("ETag", etag.as_str())?;
+            resp.insert_header("Cache-Control", cache_control)?;
+            if compressible {
+                resp.insert_header("Vary", "Accept-Encoding")?;
+            }
+            session.write_response_header(Box::new(resp), true).await?;
+            return Ok(true);
+        }
+    }
     let accept = session
         .req_header()
         .headers
         .get("accept-encoding")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let encoding = if meta.len() >= 512 && compress::is_compressible(&content_type) {
+    let encoding = if compressible {
         compress::negotiate(accept, configured, gzip)
     } else {
         None
@@ -258,9 +324,14 @@ async fn serve_static(
     let encoding = if compressor.is_some() { encoding } else { None };
     let mut resp = ResponseHeader::build(200, None)?;
     resp.insert_header("Content-Type", content_type.as_str())?;
+    resp.insert_header("ETag", etag.as_str())?;
+    resp.insert_header("Cache-Control", cache_control)?;
+    resp.insert_header("X-Content-Type-Options", "nosniff")?;
+    if compressible {
+        resp.insert_header("Vary", "Accept-Encoding")?;
+    }
     if let Some(encoding) = encoding {
         resp.insert_header("Content-Encoding", encoding.as_str())?;
-        resp.insert_header("Vary", "Accept-Encoding")?;
     } else {
         let len = meta.len().to_string();
         resp.insert_header("Content-Length", len.as_str())?;
@@ -320,6 +391,51 @@ async fn serve_static(
     Ok(true)
 }
 
+async fn serve_cached(
+    session: &mut Session,
+    cached: &CachedResponse,
+    method: &str,
+) -> Result<bool> {
+    if let Some(etag) = cached.header("etag") {
+        if let Some(if_none_match) = session
+            .req_header()
+            .headers
+            .get("if-none-match")
+            .and_then(|v| v.to_str().ok())
+        {
+            if cache::etag_matches(if_none_match, etag) {
+                let mut resp = ResponseHeader::build(304, None)?;
+                let _ = resp.append_header("ETag", etag.to_string());
+                if let Some(cache_control) = cached.header("cache-control") {
+                    let _ = resp.append_header("Cache-Control", cache_control.to_string());
+                }
+                if let Some(vary) = cached.header("vary") {
+                    let _ = resp.append_header("Vary", vary.to_string());
+                }
+                session.write_response_header(Box::new(resp), true).await?;
+                return Ok(true);
+            }
+        }
+    }
+    let mut resp = ResponseHeader::build(cached.status, None)?;
+    for (name, value) in &cached.headers {
+        let _ = resp.append_header(name.to_string(), value.to_string());
+    }
+    resp.insert_header("Content-Length", cached.body.len().to_string())?;
+    resp.insert_header("X-Cache", "HIT")?;
+    resp.insert_header("Age", cached.stored_at.elapsed().as_secs().to_string())?;
+    let head = method.eq_ignore_ascii_case("HEAD");
+    session
+        .write_response_header(Box::new(resp), head || cached.body.is_empty())
+        .await?;
+    if !head && !cached.body.is_empty() {
+        session
+            .write_response_body(Some(cached.body.clone()), true)
+            .await?;
+    }
+    Ok(true)
+}
+
 pub struct BastionProxy {
     routes: Arc<ArcSwap<FxHashMap<String, UpstreamConfig>>>,
     users: Arc<ArcSwap<FxHashSet<String>>>,
@@ -336,6 +452,7 @@ pub struct BastionProxy {
     trust_forwarded_proto: bool,
     nodes: NodeRegistry,
     conn_log: ConnectionLogger,
+    cache: ResponseCache,
     strip_headers: FxHashSet<String>,
     log_bodies: bool,
 }
@@ -377,10 +494,28 @@ impl BastionProxy {
                 .unwrap_or(false),
             nodes: NodeRegistry::load_with_db(nodes_path, db),
             conn_log: ConnectionLogger::from_env(),
+            cache: ResponseCache::from_env(),
             strip_headers,
             log_bodies: std::env::var("CONNECTION_LOG_BODIES")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
+        }
+    }
+
+    fn capture_cache_body(&self, ctx: &mut ProxyCtx, body: Option<&Bytes>, end_of_stream: bool) {
+        let Some(mut candidate) = ctx.cache_candidate.take() else {
+            return;
+        };
+        if let Some(body) = body {
+            if candidate.body.len().saturating_add(body.len()) > candidate.max_object {
+                return;
+            }
+            candidate.body.extend_from_slice(body);
+        }
+        if end_of_stream {
+            self.cache.store(candidate);
+        } else {
+            ctx.cache_candidate = Some(candidate);
         }
     }
 
@@ -409,8 +544,7 @@ impl BastionProxy {
     }
 
     fn management_allowed(&self, session: &Session) -> bool {
-        let expected =
-            std::env::var("CONTROL_WG_IP").unwrap_or_else(|_| "10.8.0.1".to_string());
+        let expected = std::env::var("CONTROL_WG_IP").unwrap_or_else(|_| "10.8.0.1".to_string());
         session
             .client_addr()
             .and_then(|a| a.as_inet())
@@ -465,6 +599,36 @@ impl BastionProxy {
                 ));
             }
         }
+        let cache_stats = self.cache.stats();
+        out.push_str("# HELP pingora_cache_hits_total Cache hits.\n");
+        out.push_str("# TYPE pingora_cache_hits_total counter\n");
+        out.push_str(&format!("pingora_cache_hits_total {}\n", cache_stats.hits));
+        out.push_str("# HELP pingora_cache_misses_total Cache misses.\n");
+        out.push_str("# TYPE pingora_cache_misses_total counter\n");
+        out.push_str(&format!(
+            "pingora_cache_misses_total {}\n",
+            cache_stats.misses
+        ));
+        out.push_str("# HELP pingora_cache_evictions_total Evicted cache entries.\n");
+        out.push_str("# TYPE pingora_cache_evictions_total counter\n");
+        out.push_str(&format!(
+            "pingora_cache_evictions_total {}\n",
+            cache_stats.evictions
+        ));
+        out.push_str("# HELP pingora_cache_entries Cached response entries.\n");
+        out.push_str("# TYPE pingora_cache_entries gauge\n");
+        out.push_str(&format!("pingora_cache_entries {}\n", cache_stats.entries));
+        out.push_str("# HELP pingora_cache_bytes Cached response bytes.\n");
+        out.push_str("# TYPE pingora_cache_bytes gauge\n");
+        out.push_str(&format!("pingora_cache_bytes {}\n", cache_stats.bytes));
+        out.push_str(
+            "# HELP pingora_connection_log_dropped_total Dropped connection log entries.\n",
+        );
+        out.push_str("# TYPE pingora_connection_log_dropped_total counter\n");
+        out.push_str(&format!(
+            "pingora_connection_log_dropped_total {}\n",
+            self.conn_log.dropped()
+        ));
         out
     }
 }
@@ -521,7 +685,7 @@ impl ProxyHttp for BastionProxy {
             .or_else(|| session.req_header().uri.host())
             .unwrap_or("")
             .to_string();
-        let host_no_port = host.split(':').next().unwrap_or(&host);
+        let host_no_port = host_key(&host);
 
         let is_tls = self.https_port != 0
             && session
@@ -561,10 +725,10 @@ impl ProxyHttp for BastionProxy {
             ts_unix: unix_secs(),
             start: Instant::now(),
             client: client_ip,
-            method,
+            method: method.clone(),
             scheme: if is_tls { "https" } else { "http" }.to_string(),
             host: host.clone(),
-            uri,
+            uri: uri.clone(),
             request_headers: redacted_headers(&session.req_header().headers),
             response_headers: Vec::new(),
             stripped_headers: Vec::new(),
@@ -573,8 +737,8 @@ impl ProxyHttp for BastionProxy {
             compression: String::new(),
         });
 
-        let is_admin = host_no_port == self.oauth.admin_host;
-        let known_route = self.routes.load().contains_key(host_no_port);
+        let is_admin = host_no_port.as_ref() == self.oauth.admin_host.as_str();
+        let known_route = self.routes.load().contains_key(host_no_port.as_ref());
 
         if !is_admin && !known_route {
             return Err(Error::new_str("Unknown host"));
@@ -598,7 +762,7 @@ impl ProxyHttp for BastionProxy {
                 .path_and_query()
                 .map(|p| p.as_str())
                 .unwrap_or("/");
-            let location = format!("https://{}{}", host, uri);
+            let location = format!("https://{}{}", host_no_port, uri);
             let mut resp = ResponseHeader::build(301, None)?;
             resp.insert_header("Location", location)?;
             resp.insert_header("Content-Length", "0")?;
@@ -608,7 +772,7 @@ impl ProxyHttp for BastionProxy {
 
         if !is_admin {
             let routes = self.routes.load();
-            if let Some(cfg) = routes.get(host_no_port) {
+            if let Some(cfg) = routes.get(host_no_port.as_ref()) {
                 ctx.body_limit = cfg.max_body_size_mb.map(|m| m.saturating_mul(1024 * 1024));
                 ctx.body_bytes = 0;
                 let client_ip = session
@@ -663,6 +827,37 @@ impl ProxyHttp for BastionProxy {
                 // Static file serving
                 if let Some(ref root) = cfg.static_root {
                     return serve_static(session, root, &cfg.compression, cfg.gzip).await;
+                }
+
+                if (method == "GET" || method == "HEAD")
+                    && self.cache.enabled()
+                    && self.cache.should_attempt(host_no_port.as_ref(), &uri)
+                    && cache::request_allows_cache(&session.req_header().headers)
+                {
+                    let accept = session
+                        .req_header()
+                        .headers
+                        .get("accept-encoding")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if let Some(hit) = self.cache.lookup(
+                        host_no_port.as_ref(),
+                        &uri,
+                        accept,
+                        &cfg.compression,
+                        cfg.gzip,
+                    ) {
+                        if let Some(trace) = ctx.trace.as_mut() {
+                            trace.status = hit.status;
+                            trace.upstream = "cache".to_string();
+                            trace.compression = "cache".to_string();
+                        }
+                        return serve_cached(session, &hit, &method).await;
+                    }
+                    ctx.cache_request = Some(CacheRequest {
+                        host: host_no_port.to_string(),
+                        uri: uri.clone(),
+                    });
                 }
             }
         }
@@ -767,11 +962,17 @@ impl ProxyHttp for BastionProxy {
                 ctx.decoder = None;
                 ctx.compressor = None;
             }
+            self.capture_cache_body(ctx, body.as_ref(), end_of_stream);
             return Ok(None);
         }
-        let Some(encoder) = ctx.compressor.as_mut() else {
+        if ctx.compressor.is_none() {
+            self.capture_cache_body(ctx, body.as_ref(), end_of_stream);
             return Ok(None);
-        };
+        }
+        let encoder = ctx
+            .compressor
+            .as_mut()
+            .expect("compressor checked immediately above");
         let input = body.take().unwrap_or_default();
         match encoder.encode(&input, end_of_stream) {
             Ok(out) => {
@@ -788,6 +989,7 @@ impl ProxyHttp for BastionProxy {
         if end_of_stream {
             ctx.compressor = None;
         }
+        self.capture_cache_body(ctx, body.as_ref(), end_of_stream);
         Ok(None)
     }
 
@@ -803,11 +1005,11 @@ impl ProxyHttp for BastionProxy {
             .and_then(|v| v.to_str().ok())
             .or_else(|| session.req_header().uri.host())
             .unwrap_or("");
-        let host_no_port = host.split(':').next().unwrap_or(host);
+        let host_no_port = host_key(host);
 
         let routes = self.routes.load();
         let cfg = routes
-            .get(host_no_port)
+            .get(host_no_port.as_ref())
             .ok_or_else(|| Error::new_str("Unknown host"))?;
 
         release_lb(ctx);
@@ -897,8 +1099,8 @@ impl ProxyHttp for BastionProxy {
             .and_then(|v| v.to_str().ok())
             .or_else(|| session.req_header().uri.host())
             .unwrap_or("");
-        let host_no_port = host.split(':').next().unwrap_or(host);
-        if let Some(cfg) = self.routes.load().get(host_no_port) {
+        let host_no_port = host_key(host);
+        if let Some(cfg) = self.routes.load().get(host_no_port.as_ref()) {
             if cfg.strip_prefix {
                 if let Some(ref prefix) = cfg.path_prefix {
                     let path = upstream_request.uri.path();
@@ -941,8 +1143,8 @@ impl ProxyHttp for BastionProxy {
             .and_then(|v| v.to_str().ok())
             .or_else(|| session.req_header().uri.host())
             .unwrap_or("");
-        let host_no_port = host.split(':').next().unwrap_or(host);
-        if let Some(cfg) = self.routes.load().get(host_no_port) {
+        let host_no_port = host_key(host);
+        if let Some(cfg) = self.routes.load().get(host_no_port.as_ref()) {
             for (k, v) in &cfg.response_headers {
                 let _ = upstream_response.insert_header(k.clone(), v.as_str());
             }
@@ -1005,8 +1207,7 @@ impl ProxyHttp for BastionProxy {
                                         .insert_header("Content-Encoding", encoding.as_str())?;
                                     ctx.compressor = Some(encoder);
                                     if let Some(trace) = ctx.trace.as_mut() {
-                                        trace.compression =
-                                            format!("zstd->{}", encoding.as_str());
+                                        trace.compression = format!("zstd->{}", encoding.as_str());
                                     }
                                 }
                             } else if let Some(trace) = ctx.trace.as_mut() {
@@ -1041,9 +1242,7 @@ impl ProxyHttp for BastionProxy {
             if compressible {
                 if let Some(encoding) = compress::negotiate(accept, &cfg.compression, cfg.gzip) {
                     let zstd_level = compress::zstd_level_for(content_length);
-                    if let Ok(encoder) =
-                        Encoder::new_with_zstd_level(encoding, zstd_level)
-                    {
+                    if let Ok(encoder) = Encoder::new_with_zstd_level(encoding, zstd_level) {
                         upstream_response.remove_header("content-length");
                         upstream_response.insert_header("Content-Encoding", encoding.as_str())?;
                         let vary = upstream_response
@@ -1098,6 +1297,53 @@ impl ProxyHttp for BastionProxy {
         if let Some(trace) = ctx.trace.as_mut() {
             trace.status = status;
         }
+        if let Some(request) = ctx.cache_request.take() {
+            let method = session.req_header().method.as_str();
+            match cache::response_policy(
+                &session.req_header().headers,
+                &upstream_response.headers,
+                status,
+                method,
+            ) {
+                Some(ttl) => {
+                    let too_large = upstream_response
+                        .headers
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map(|len| len > self.cache.max_object_bytes() as u64)
+                        .unwrap_or(false);
+                    if !too_large {
+                        let encoding = match upstream_response
+                            .headers
+                            .get("content-encoding")
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            Some(value) => match CachedEncoding::from_header(value) {
+                                Some(encoding) => encoding,
+                                None => return Ok(()),
+                            },
+                            None => CachedEncoding::Identity,
+                        };
+                        ctx.cache_candidate = Some(CacheCandidate {
+                            host: request.host,
+                            uri: request.uri,
+                            encoding,
+                            status,
+                            headers: cache::store_headers(&upstream_response.headers),
+                            ttl,
+                            body: BytesMut::new(),
+                            max_object: self.cache.max_object_bytes(),
+                        });
+                    }
+                }
+                None => {
+                    if status == 200 && !cache::has_explicit_ttl(&upstream_response.headers) {
+                        self.cache.mark_uncacheable(&request.host, &request.uri);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1111,12 +1357,12 @@ impl ProxyHttp for BastionProxy {
             .and_then(|v| v.to_str().ok())
             .or_else(|| session.req_header().uri.host())
             .unwrap_or("");
-        let host_no_port = host.split(':').next().unwrap_or(host);
+        let host_no_port = host_key(host);
         let status = session
             .response_written()
             .map(|r| r.status.as_u16())
             .unwrap_or(if e.is_some() { 502 } else { 0 });
-        if host_no_port != self.oauth.admin_host && !host_no_port.is_empty() {
+        if host_no_port.as_ref() != self.oauth.admin_host.as_str() && !host_no_port.is_empty() {
             let now = unix_secs();
             let entry = UpstreamStatus {
                 last_seen_unix: now,
@@ -1166,7 +1412,7 @@ impl ProxyHttp for BastionProxy {
                 "request_body_preview": body_preview,
                 "error": e.map(|err| err.to_string()).unwrap_or_default(),
             });
-            self.conn_log.write(&entry);
+            self.conn_log.write(entry);
         }
     }
 }

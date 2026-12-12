@@ -1,7 +1,9 @@
 use crate::core::config::{CertEntry, OAuthConfig, RouteEntry, UpstreamConfig, UpstreamStatus};
 use crate::features::nodes::registry::{NodeMeta, NodeRegistry, NodeView};
-use crate::features::proxy::obs::search_connections;
 use crate::features::nodes::{enroll, manage as node_manage, ssh};
+use crate::features::proxy::cache;
+use crate::features::proxy::compress;
+use crate::features::proxy::obs::search_connections;
 use crate::features::{docker, terminal, wireguard};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -10,7 +12,7 @@ use pingora::prelude::*;
 use pingora::proxy::Session;
 use rust_embed::RustEmbed;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -35,6 +37,88 @@ pub async fn send_response(
     }
     session.write_response_header(Box::new(resp), false).await?;
     session.write_response_body(Some(body_bytes), true).await?;
+    Ok(true)
+}
+
+fn embedded_cache_control(path: &str) -> &'static str {
+    if path.starts_with("_app/immutable/") || path.contains("/immutable/") {
+        "public, max-age=31536000, immutable"
+    } else if path.ends_with(".html") {
+        "no-cache"
+    } else {
+        "public, max-age=86400"
+    }
+}
+
+async fn send_embedded_asset(
+    session: &mut Session,
+    path: &str,
+    data: &[u8],
+    etag: &str,
+) -> Result<bool> {
+    let cache_control = embedded_cache_control(path);
+    if let Some(if_none_match) = session
+        .req_header()
+        .headers
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+    {
+        if cache::etag_matches(if_none_match, etag) {
+            let mut resp = ResponseHeader::build(304, None)?;
+            resp.insert_header("ETag", etag)?;
+            resp.insert_header("Cache-Control", cache_control)?;
+            session.write_response_header(Box::new(resp), true).await?;
+            return Ok(true);
+        }
+    }
+
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let accept = session
+        .req_header()
+        .headers
+        .get("accept-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let compressible = data.len() >= 512 && compress::is_compressible(mime.as_ref());
+    let encoding = if compressible {
+        compress::negotiate(
+            accept,
+            &["zstd".to_string(), "gzip".to_string(), "br".to_string()],
+            false,
+        )
+    } else {
+        None
+    };
+    let (body, encoding) = match encoding {
+        Some(encoding) => match compress::Encoder::new(encoding) {
+            Ok(mut encoder) => match encoder.encode(data, true) {
+                Ok(output) => (Bytes::from(output), Some(encoding)),
+                Err(_) => (Bytes::copy_from_slice(data), None),
+            },
+            Err(_) => (Bytes::copy_from_slice(data), None),
+        },
+        None => (Bytes::copy_from_slice(data), None),
+    };
+
+    let mut resp = ResponseHeader::build(200, None)?;
+    resp.insert_header("Content-Type", mime.as_ref())?;
+    resp.insert_header("ETag", etag)?;
+    resp.insert_header("Cache-Control", cache_control)?;
+    resp.insert_header("X-Content-Type-Options", "nosniff")?;
+    if compressible {
+        resp.insert_header("Vary", "Accept-Encoding")?;
+    }
+    if let Some(encoding) = encoding {
+        resp.insert_header("Content-Encoding", encoding.as_str())?;
+    }
+    resp.insert_header("Content-Length", body.len().to_string())?;
+    let head = session.req_header().method.as_str() == "HEAD";
+    session
+        .write_response_header(Box::new(resp), head || body.is_empty())
+        .await?;
+    if !head && !body.is_empty() {
+        session.write_response_body(Some(body), true).await?;
+    }
     Ok(true)
 }
 
@@ -140,7 +224,7 @@ pub async fn handle_admin(
     total_reqs: &Arc<AtomicU64>,
     uptime_secs: u64,
     write_lock: &Mutex<()>,
-    routes_path: &PathBuf,
+    routes_path: &Path,
     db: Option<&crate::core::store::Db>,
     oauth: &OAuthConfig,
     http_client: &reqwest::Client,
@@ -1232,14 +1316,16 @@ pub async fn handle_admin(
     } else {
         asset_path
     };
-    let file = Assets::get(lookup).or_else(|| Assets::get("index.html"));
-    match file {
-        Some(content) => {
-            let mime = mime_guess::from_path(lookup).first_or_octet_stream();
-            send_response(session, 200, mime.as_ref(), content.data.into_owned(), &[]).await
-        }
-        None => send_response(session, 404, "text/plain", "Not Found", &[]).await,
-    }
+    let (lookup, content) = match Assets::get(lookup) {
+        Some(content) => (lookup, content),
+        None => match Assets::get("index.html") {
+            Some(content) => ("index.html", content),
+            None => return send_response(session, 404, "text/plain", "Not Found", &[]).await,
+        },
+    };
+    let hash = content.metadata.sha256_hash();
+    let etag = format!("\"{}\"", hex::encode(&hash[..16]));
+    send_embedded_asset(session, lookup, content.data.as_ref(), &etag).await
 }
 
 const LOGIN_HTML: &str = r#"<!DOCTYPE html><html><head><title>Pingora Admin</title>
