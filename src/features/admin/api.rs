@@ -54,7 +54,7 @@ fn embedded_cache_control(path: &str) -> &'static str {
 async fn send_embedded_asset(
     session: &mut Session,
     path: &str,
-    data: &[u8],
+    data: Bytes,
     etag: &str,
 ) -> Result<bool> {
     let cache_control = embedded_cache_control(path);
@@ -80,21 +80,27 @@ async fn send_embedded_asset(
         .get("accept-encoding")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let compressible = data.len() >= 512 && compress::is_compressible(mime.as_ref());
+    // Compressing multi-megabyte encoder windows for a few large, immutable
+    // chunks costs more RAM than it saves. The browser caches these anyway.
+    const MAX_EMBEDDED_COMPRESS: usize = 256 * 1024;
+    let compressible = (512..=MAX_EMBEDDED_COMPRESS).contains(&data.len())
+        && compress::is_compressible(mime.as_ref());
     let encoding = if compressible {
-        compress::negotiate_strs(accept, &["zstd", "gzip", "br"], false)
+        // Skip brotli here: its multi-megabyte window is a poor RAM trade for
+        // small admin assets. Every browser that requests these accepts gzip.
+        compress::negotiate_strs(accept, &["zstd", "gzip"], false)
     } else {
         None
     };
     let (body, encoding) = match encoding {
         Some(encoding) => match compress::Encoder::new(encoding) {
-            Ok(mut encoder) => match encoder.encode(data, true) {
+            Ok(mut encoder) => match encoder.encode(&data, true) {
                 Ok(output) => (Bytes::from(output), Some(encoding)),
-                Err(_) => (Bytes::copy_from_slice(data), None),
+                Err(_) => (data, None),
             },
-            Err(_) => (Bytes::copy_from_slice(data), None),
+            Err(_) => (data, None),
         },
-        None => (Bytes::copy_from_slice(data), None),
+        None => (data, None),
     };
 
     let mut resp = ResponseHeader::build(200, None)?;
@@ -1431,7 +1437,13 @@ pub async fn handle_admin(
     };
     let hash = content.metadata.sha256_hash();
     let etag = format!("\"{}\"", hex::encode(&hash[..16]));
-    send_embedded_asset(session, lookup, content.data.as_ref(), &etag).await
+    // Borrowed embedded bytes point into .rodata, so serving them does not
+    // allocate a per-request copy of the asset.
+    let data = match content.data {
+        std::borrow::Cow::Borrowed(bytes) => Bytes::from_static(bytes),
+        std::borrow::Cow::Owned(bytes) => Bytes::from(bytes),
+    };
+    send_embedded_asset(session, lookup, data, &etag).await
 }
 
 const LOGIN_HTML: &str = r#"<!DOCTYPE html><html><head><title>Pingora Admin</title>
