@@ -9,8 +9,8 @@ use crate::features::proxy::cache::{
 };
 use crate::features::proxy::compress::{self, Encoder};
 use crate::features::proxy::obs::{unix_secs, ConnectionLogger};
-use crate::features::proxy::s3::S3Cache;
-use arc_swap::ArcSwap;
+use crate::features::proxy::s3::{self, S3Cache};
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures_util::FutureExt;
@@ -455,7 +455,7 @@ pub struct BastionProxy {
     nodes: NodeRegistry,
     conn_log: ConnectionLogger,
     cache: ResponseCache,
-    s3: Option<Arc<S3Cache>>,
+    s3: ArcSwapOption<S3Cache>,
     strip_headers: FxHashSet<String>,
     log_bodies: bool,
 }
@@ -470,6 +470,14 @@ impl BastionProxy {
         let nodes_path = std::env::var("NODES_FILE")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/etc/pingora-proxy/nodes.json"));
+        let s3_config = s3::load_config(db.as_deref());
+        let s3_cache = match S3Cache::from_config(&s3_config) {
+            Ok(cache) => cache,
+            Err(error) => {
+                log::error!("S3 cache disabled: {error}");
+                None
+            }
+        };
         let strip_headers = std::env::var("STRIP_RESPONSE_HEADERS")
             .unwrap_or_else(|_| {
                 "x-tag,x-node-tag,x-node-id,x-connection-id,x-request-id,server,x-powered-by"
@@ -498,7 +506,7 @@ impl BastionProxy {
             nodes: NodeRegistry::load_with_db(nodes_path, db),
             conn_log: ConnectionLogger::from_env(),
             cache: ResponseCache::from_env(),
-            s3: S3Cache::from_env(),
+            s3: ArcSwapOption::new(s3_cache),
             strip_headers,
             log_bodies: std::env::var("CONNECTION_LOG_BODIES")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
@@ -517,7 +525,7 @@ impl BastionProxy {
             candidate.body.extend_from_slice(body);
         }
         if end_of_stream {
-            if let Some(s3) = &self.s3 {
+            if let Some(s3) = self.s3.load_full() {
                 s3.enqueue_put(&candidate);
             }
             self.cache.store(candidate);
@@ -628,7 +636,7 @@ impl BastionProxy {
         out.push_str("# HELP pingora_cache_bytes Cached response bytes.\n");
         out.push_str("# TYPE pingora_cache_bytes gauge\n");
         out.push_str(&format!("pingora_cache_bytes {}\n", cache_stats.bytes));
-        if let Some(s3) = &self.s3 {
+        if let Some(s3) = self.s3.load_full() {
             let stats = s3.stats();
             out.push_str("# HELP pingora_s3_cache_hits_total S3 L2 cache hits.\n");
             out.push_str("# TYPE pingora_s3_cache_hits_total counter\n");
@@ -851,8 +859,9 @@ impl ProxyHttp for BastionProxy {
                     return serve_static(session, root, &cfg.compression, cfg.gzip).await;
                 }
 
+                let s3 = self.s3.load_full();
                 if (method == "GET" || method == "HEAD")
-                    && (self.cache.enabled() || self.s3.is_some())
+                    && (self.cache.enabled() || s3.is_some())
                     && cache::request_allows_cache(&session.req_header().headers)
                 {
                     let accept = session
@@ -880,7 +889,7 @@ impl ProxyHttp for BastionProxy {
                         }
                     }
                     if method == "GET" {
-                        if let Some(s3) = &self.s3 {
+                        if let Some(s3) = &s3 {
                             if let Some(object) =
                                 s3.fetch(host_no_port.as_ref(), &uri, accept, cfg).await
                             {
@@ -903,8 +912,7 @@ impl ProxyHttp for BastionProxy {
                             }
                         }
                     }
-                    let s3_allowed = self
-                        .s3
+                    let s3_allowed = s3
                         .as_ref()
                         .map(|s3| s3.matches(host_no_port.as_ref(), path))
                         .unwrap_or(false);
@@ -930,6 +938,7 @@ impl ProxyHttp for BastionProxy {
                 &self.write_lock,
                 &self.routes_path,
                 self.db.as_deref(),
+                &self.s3,
                 &self.oauth,
                 &self.http_client,
                 &self.nodes,
@@ -1362,12 +1371,11 @@ impl ProxyHttp for BastionProxy {
                 method,
             ) {
                 Some(ttl) => {
-                    let max_object = self.cache.max_object_bytes().max(
-                        self.s3
-                            .as_ref()
-                            .map(|s3| s3.max_object_bytes())
-                            .unwrap_or(0),
-                    );
+                    let s3 = self.s3.load_full();
+                    let max_object = self
+                        .cache
+                        .max_object_bytes()
+                        .max(s3.as_ref().map(|s3| s3.max_object_bytes()).unwrap_or(0));
                     let too_large = upstream_response
                         .headers
                         .get("content-length")

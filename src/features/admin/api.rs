@@ -4,8 +4,9 @@ use crate::features::nodes::{enroll, manage as node_manage, ssh};
 use crate::features::proxy::cache;
 use crate::features::proxy::compress;
 use crate::features::proxy::obs::search_connections;
+use crate::features::proxy::s3::{self, S3Cache, S3CacheConfig};
 use crate::features::{docker, terminal, wireguard};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
 use pingora::prelude::*;
@@ -226,6 +227,7 @@ pub async fn handle_admin(
     write_lock: &Mutex<()>,
     routes_path: &Path,
     db: Option<&crate::core::store::Db>,
+    s3: &ArcSwapOption<S3Cache>,
     oauth: &OAuthConfig,
     http_client: &reqwest::Client,
     nodes: &NodeRegistry,
@@ -731,6 +733,68 @@ pub async fn handle_admin(
             return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await;
         }
         return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+    }
+
+    if path == "/api/s3-cache" && method == "GET" {
+        let config = s3::load_config(db);
+        let stats = s3
+            .load_full()
+            .map(|cache| cache.stats())
+            .unwrap_or_default();
+        let response = serde_json::json!({
+            "config": config.redacted(),
+            "secret_key_set": config.secret_set(),
+            "session_token_set": !config.session_token.is_empty(),
+            "active": s3.load().is_some(),
+            "stats": stats,
+        });
+        return send_response(
+            session,
+            200,
+            "application/json",
+            response.to_string(),
+            &[("Cache-Control", "no-store")],
+        )
+        .await;
+    }
+
+    if path == "/api/s3-cache" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(mut next) = serde_json::from_slice::<S3CacheConfig>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        let previous = s3::load_config(db);
+        // A blank secret means "keep the stored one", so the UI never has to
+        // round-trip credentials.
+        if next.secret_key.trim().is_empty() {
+            next.secret_key = previous.secret_key;
+        }
+        if next.session_token.trim().is_empty() {
+            next.session_token = previous.session_token;
+        }
+        if let Err(error) = next.validate() {
+            return send_response(session, 400, "text/plain", error, &[]).await;
+        }
+        let built = match S3Cache::from_config(&next) {
+            Ok(cache) => cache,
+            Err(error) => return send_response(session, 400, "text/plain", error, &[]).await,
+        };
+        let _lock = write_lock.lock().await;
+        if let Err(error) = s3::save_config(db, &next) {
+            return send_response(session, 500, "text/plain", error, &[]).await;
+        }
+        s3.store(built);
+        log::info!("s3 cache configuration updated");
+        let response = serde_json::json!({
+            "config": next.redacted(),
+            "secret_key_set": next.secret_set(),
+            "session_token_set": !next.session_token.is_empty(),
+            "active": s3.load().is_some(),
+            "stats": s3.load_full().map(|cache| cache.stats()).unwrap_or_default(),
+        });
+        return send_response(session, 200, "application/json", response.to_string(), &[]).await;
     }
 
     if path == "/api/routes" && method == "GET" {

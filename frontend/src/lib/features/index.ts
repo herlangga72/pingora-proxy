@@ -7,6 +7,7 @@ import docker from './docker/index';
 import terminal from './terminal/index';
 import users from './users/index';
 import system from './system/index';
+import s3cache from './s3cache/index';
 
 // Feature registry hook: add new feature modules here.
 export const features: FeatureModule[] = [
@@ -17,7 +18,8 @@ export const features: FeatureModule[] = [
   docker,
   terminal,
   users,
-  system
+  system,
+  s3cache
 ];
 
 export function getFeature(id: string): FeatureModule {

@@ -156,25 +156,36 @@ CONNECTION_LOG_QUEUE=8192
 Selected static responses can be copied to S3 and served from S3 when the
 in-memory cache misses. The home origin is then only hit on a cold cache.
 
-```ini
-S3_CACHE_ENABLED=1
-S3_CACHE_BUCKET=my-proxy-cache
-S3_CACHE_REGION=ap-southeast-1
-S3_CACHE_PREFIX=pingora-cache
-S3_CACHE_HOSTS=pdf.example.com,n8n.example.com
-S3_CACHE_PATHS=/assets,/public/static
-S3_CACHE_EXTENSIONS=.js,.css,.woff2,.png
-S3_CACHE_TTL_SECS=86400
-S3_CACHE_MAX_OBJECT_BYTES=8388608
-AWS_ACCESS_KEY_ID=<cache-writer-key>
-AWS_SECRET_ACCESS_KEY=<cache-writer-secret>
+The cache has its own configuration section. Open **S3 Cache** in the admin UI,
+or write the `s3_cache` section to the control-plane database. The same section
+is mirrored to `/etc/pingora-proxy/s3-cache.json` (mode `0600`) for bootstrap
+and backup. Environment variables are not used.
+
+```json
+{
+  "enabled": true,
+  "bucket": "my-proxy-cache",
+  "region": "ap-southeast-1",
+  "prefix": "pingora-cache",
+  "endpoint": "",
+  "path_style": false,
+  "access_key": "<cache-writer-key>",
+  "secret_key": "<cache-writer-secret>",
+  "session_token": "",
+  "ttl_secs": 86400,
+  "max_object_bytes": 8388608,
+  "hosts": ["pdf.example.com", "n8n.example.com"],
+  "paths": ["/assets", "/public/static"],
+  "extensions": [".js", ".css", ".woff2", ".png"]
+}
 ```
 
+Saving the section validates it and swaps the live cache without a restart.
 The request path is memory cache, then S3, then origin. Only responses that
 already pass the cache policy are uploaded. Each content encoding is stored as
 a separate object. Uploads run asynchronously and never delay the client
 response. A short negative cache prevents a cold asset from causing an S3
-request storm.
+request storm. S3 hits are promoted into the in-memory cache.
 
 Minimum IAM policy for the cache prefix:
 

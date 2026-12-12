@@ -5,6 +5,7 @@ use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http::Method;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,195 @@ type HmacSha256 = Hmac<Sha256>;
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-#[derive(Clone, Copy, Default)]
+pub const S3_CONFIG_KEY: &str = "s3_cache";
+pub const S3_CONFIG_FILE: &str = "/etc/pingora-proxy/s3-cache.json";
+
+fn default_region() -> String {
+    "ap-southeast-1".to_string()
+}
+
+fn default_prefix() -> String {
+    "pingora-cache".to_string()
+}
+
+fn default_ttl_secs() -> u64 {
+    86_400
+}
+
+fn default_max_object_bytes() -> usize {
+    8 * 1024 * 1024
+}
+
+/// The `s3_cache` configuration section. It is stored in the control-plane
+/// database and edited from the admin UI, never from environment variables.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct S3CacheConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default = "default_region")]
+    pub region: String,
+    #[serde(default = "default_prefix")]
+    pub prefix: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub path_style: bool,
+    #[serde(default)]
+    pub access_key: String,
+    #[serde(default)]
+    pub secret_key: String,
+    #[serde(default)]
+    pub session_token: String,
+    #[serde(default = "default_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default = "default_max_object_bytes")]
+    pub max_object_bytes: usize,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+}
+
+impl Default for S3CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bucket: String::new(),
+            region: default_region(),
+            prefix: default_prefix(),
+            endpoint: String::new(),
+            path_style: false,
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: String::new(),
+            ttl_secs: default_ttl_secs(),
+            max_object_bytes: default_max_object_bytes(),
+            hosts: Vec::new(),
+            paths: Vec::new(),
+            extensions: Vec::new(),
+        }
+    }
+}
+
+impl S3CacheConfig {
+    /// Safe to hand to the admin UI: credentials are blanked.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.secret_key.clear();
+        copy.session_token.clear();
+        copy
+    }
+
+    pub fn secret_set(&self) -> bool {
+        !self.secret_key.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.bucket.trim().is_empty() {
+            return Err("bucket is required".to_string());
+        }
+        if self.bucket.contains('/') || self.bucket.chars().any(char::is_whitespace) {
+            return Err("bucket must not contain '/' or whitespace".to_string());
+        }
+        if self.region.trim().is_empty() {
+            return Err("region is required".to_string());
+        }
+        if self.access_key.trim().is_empty() || self.secret_key.trim().is_empty() {
+            return Err("access key and secret key are required".to_string());
+        }
+        if self.hosts.is_empty() {
+            return Err("at least one host pattern is required".to_string());
+        }
+        for host in &self.hosts {
+            if host.is_empty()
+                || host
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch == '/' || ch == ':')
+            {
+                return Err(format!("invalid host pattern: {host}"));
+            }
+        }
+        if !self.endpoint.trim().is_empty() {
+            let endpoint = self.endpoint.trim();
+            let url = reqwest::Url::parse(endpoint)
+                .map_err(|_| "endpoint must be a valid http(s) URL".to_string())?;
+            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                return Err("endpoint must be a valid http(s) URL".to_string());
+            }
+        }
+        if !(1..=7 * 86_400).contains(&self.ttl_secs) {
+            return Err("ttl_secs must be between 1 and 604800".to_string());
+        }
+        if !(64 * 1024..=64 * 1024 * 1024).contains(&self.max_object_bytes) {
+            return Err("max_object_bytes must be between 65536 and 67108864".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Load the section from the control-plane database, falling back to the
+/// bootstrap JSON file. Invalid content is ignored, not fatal.
+pub fn load_config(db: Option<&crate::core::store::Db>) -> S3CacheConfig {
+    if let Some(db) = db {
+        match db.load_setting(S3_CONFIG_KEY) {
+            Ok(Some(data)) => match serde_json::from_str::<S3CacheConfig>(&data) {
+                Ok(config) => return config,
+                Err(error) => log::error!("ignoring invalid {S3_CONFIG_KEY} setting: {error}"),
+            },
+            Ok(None) => {}
+            Err(error) => log::error!("cannot read {S3_CONFIG_KEY} setting: {error}"),
+        }
+    }
+    std::fs::read_to_string(S3_CONFIG_FILE)
+        .ok()
+        .and_then(|data| serde_json::from_str::<S3CacheConfig>(&data).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_config(
+    db: Option<&crate::core::store::Db>,
+    config: &S3CacheConfig,
+) -> Result<(), String> {
+    config.validate()?;
+    let json = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
+    if let Some(db) = db {
+        db.save_setting(S3_CONFIG_KEY, &json)?;
+    }
+    if let Some(parent) = std::path::Path::new(S3_CONFIG_FILE).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(S3_CONFIG_FILE)
+            .map_err(|error| format!("cannot write {S3_CONFIG_FILE}: {error}"))?;
+        file.write_all(json.as_bytes())
+            .map_err(|error| format!("cannot write {S3_CONFIG_FILE}: {error}"))?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(S3_CONFIG_FILE, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(S3_CONFIG_FILE, json.as_bytes())
+            .map_err(|error| format!("cannot write {S3_CONFIG_FILE}: {error}"))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
 pub struct S3Stats {
     pub hits: u64,
     pub misses: u64,
@@ -51,96 +240,84 @@ pub struct S3Cache {
 }
 
 impl S3Cache {
-    pub fn from_env() -> Option<Arc<Self>> {
-        if !env_flag("S3_CACHE_ENABLED") {
-            return None;
+    /// Build a live cache from a validated config section. Returns `Ok(None)`
+    /// when the section is disabled.
+    pub fn from_config(config: &S3CacheConfig) -> Result<Option<Arc<Self>>, String> {
+        config.validate()?;
+        if !config.enabled {
+            return Ok(None);
         }
-        let bucket = env_string("S3_CACHE_BUCKET").unwrap_or_default();
-        let access_key = env_string("S3_CACHE_ACCESS_KEY")
-            .or_else(|| env_string("AWS_ACCESS_KEY_ID"))
-            .unwrap_or_default();
-        let secret_key = env_string("S3_CACHE_SECRET_KEY")
-            .or_else(|| env_string("AWS_SECRET_ACCESS_KEY"))
-            .unwrap_or_default();
-        let hosts = parse_list("S3_CACHE_HOSTS")
-            .into_iter()
-            .map(|host| host.to_ascii_lowercase())
+        let hosts = config
+            .hosts
+            .iter()
+            .map(|host| host.trim().to_ascii_lowercase())
+            .filter(|host| !host.is_empty())
             .collect::<Vec<_>>();
-        if bucket.is_empty() || access_key.is_empty() || secret_key.is_empty() || hosts.is_empty() {
-            log::error!(
-                "S3 cache disabled: S3_CACHE_BUCKET, S3_CACHE_HOSTS, and AWS credentials are required"
-            );
-            return None;
-        }
-        let region = env_string("S3_CACHE_REGION")
-            .or_else(|| env_string("AWS_REGION"))
-            .unwrap_or_else(|| "ap-southeast-1".to_string());
-        let prefix = sanitize_prefix(
-            &env_string("S3_CACHE_PREFIX").unwrap_or_else(|| "pingora-cache".to_string()),
-        );
-        let endpoint = env_string("S3_CACHE_ENDPOINT").filter(|value| !value.is_empty());
-        let path_style = env_flag("S3_CACHE_PATH_STYLE")
-            || endpoint
-                .as_ref()
-                .map(|value| !value.contains("amazonaws.com"))
-                .unwrap_or(false);
-        let ttl =
-            Duration::from_secs(env_usize("S3_CACHE_TTL_SECS", 86_400).clamp(1, 7 * 86_400) as u64);
-        let max_object_bytes = env_usize("S3_CACHE_MAX_OBJECT_BYTES", 8 * 1024 * 1024)
-            .clamp(64 * 1024, 64 * 1024 * 1024);
-        let path_prefixes = parse_list("S3_CACHE_PATHS")
-            .into_iter()
+        let path_prefixes = config
+            .paths
+            .iter()
             .map(|value| {
+                let value = value.trim().to_string();
                 if value.starts_with('/') {
                     value
                 } else {
                     format!("/{value}")
                 }
             })
+            .filter(|value| value != "/")
             .collect::<Vec<_>>();
-        let extensions = parse_list("S3_CACHE_EXTENSIONS")
-            .into_iter()
+        let extensions = config
+            .extensions
+            .iter()
             .map(|value| {
-                let value = value.to_ascii_lowercase();
+                let value = value.trim().to_ascii_lowercase();
                 if value.starts_with('.') {
                     value
                 } else {
                     format!(".{value}")
                 }
             })
+            .filter(|value| value.len() > 1)
             .collect::<Vec<_>>();
-        let config = S3Config {
-            bucket,
-            region,
-            prefix,
+        let endpoint = Some(config.endpoint.trim().to_string()).filter(|value| !value.is_empty());
+        let path_style = config.path_style
+            || endpoint
+                .as_ref()
+                .map(|value| !value.contains("amazonaws.com"))
+                .unwrap_or(false);
+        let internal = S3Config {
+            bucket: config.bucket.trim().to_string(),
+            region: config.region.trim().to_string(),
+            prefix: sanitize_prefix(&config.prefix),
             endpoint,
             path_style,
-            access_key,
-            secret_key,
-            session_token: env_string("AWS_SESSION_TOKEN").filter(|value| !value.is_empty()),
-            ttl,
-            max_object_bytes,
+            access_key: config.access_key.trim().to_string(),
+            secret_key: config.secret_key.trim().to_string(),
+            session_token: Some(config.session_token.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            ttl: Duration::from_secs(config.ttl_secs.clamp(1, 7 * 86_400)),
+            max_object_bytes: config.max_object_bytes.clamp(64 * 1024, 64 * 1024 * 1024),
             hosts,
             path_prefixes,
             extensions,
         };
         log::info!(
             "S3 cache enabled: bucket={} region={} hosts={} paths={} extensions={}",
-            config.bucket,
-            config.region,
-            config.hosts.join(","),
-            if config.path_prefixes.is_empty() {
+            internal.bucket,
+            internal.region,
+            internal.hosts.join(","),
+            if internal.path_prefixes.is_empty() {
                 "*".to_string()
             } else {
-                config.path_prefixes.join(",")
+                internal.path_prefixes.join(",")
             },
-            if config.extensions.is_empty() {
+            if internal.extensions.is_empty() {
                 "*".to_string()
             } else {
-                config.extensions.join(",")
+                internal.extensions.join(",")
             }
         );
-        Self::new(config).ok().map(Arc::new)
+        Self::new(internal).map(Arc::new).map(Some)
     }
 
     fn new(config: S3Config) -> Result<Self, String> {
@@ -389,9 +566,17 @@ impl S3Cache {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND
-            || response.status() == reqwest::StatusCode::FORBIDDEN
-        {
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            // A missing object returns AccessDenied when the key cannot list
+            // the bucket. Bad credentials look similar, but their error code
+            // is unambiguous and worth surfacing in the error counter.
+            let body = response.text().await.unwrap_or_default();
+            if auth_failure(&body) {
+                return Err(format!("GET 403: {}", error_code(&body)));
+            }
             return Ok(None);
         }
         if !response.status().is_success() {
@@ -576,32 +761,6 @@ fn predicted_encoding(cfg: &UpstreamConfig, accept: &str) -> CachedEncoding {
     }
 }
 
-fn env_string(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.is_empty())
-}
-
-fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .map(|value| matches!(value.as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-}
-
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-}
-
-fn parse_list(name: &str) -> Vec<String> {
-    std::env::var(name)
-        .unwrap_or_default()
-        .split(',')
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .collect()
-}
-
 fn sanitize_prefix(prefix: &str) -> String {
     let prefix = prefix.trim().trim_matches('/');
     let prefix = prefix
@@ -646,6 +805,29 @@ fn host_matches(pattern: &str, host: &str) -> bool {
 
 fn path_ends_with_ignore_case(path: &str, suffix: &str) -> bool {
     path.len() >= suffix.len() && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+fn auth_failure(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    body.contains("invalidaccesskeyid")
+        || body.contains("signaturedoesnotmatch")
+        || body.contains("expiredtoken")
+        || body.contains("tokenrefreshrequired")
+}
+
+fn error_code(body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    for code in [
+        "InvalidAccessKeyId",
+        "SignatureDoesNotMatch",
+        "ExpiredToken",
+        "TokenRefreshRequired",
+    ] {
+        if lower.contains(&code.to_ascii_lowercase()) {
+            return code.to_string();
+        }
+    }
+    "AccessDenied".to_string()
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -700,6 +882,77 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_missing_objects_from_bad_credentials() {
+        assert!(!auth_failure(
+            "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+        ));
+        assert!(auth_failure(
+            "<Error><Code>InvalidAccessKeyId</Code></Error>"
+        ));
+        assert!(auth_failure(
+            "<Error><Code>SignatureDoesNotMatch</Code></Error>"
+        ));
+        assert_eq!(
+            error_code("<Error><Code>SignatureDoesNotMatch</Code></Error>"),
+            "SignatureDoesNotMatch"
+        );
+    }
+
+    #[test]
+    fn config_section_round_trips_and_redacts_secrets() {
+        let json = r#"{
+            "enabled": true,
+            "bucket": "cache-bucket",
+            "region": "ap-southeast-1",
+            "hosts": ["*.example.test"],
+            "access_key": "AKIAEXAMPLE",
+            "secret_key": "very-secret",
+            "session_token": "token"
+        }"#;
+        let config: S3CacheConfig = serde_json::from_str(json).unwrap();
+        assert!(config.validate().is_ok());
+        assert_eq!(config.prefix, "pingora-cache");
+        assert_eq!(config.ttl_secs, 86_400);
+        assert!(config.secret_set());
+        let redacted = config.redacted();
+        assert!(redacted.secret_key.is_empty());
+        assert!(redacted.session_token.is_empty());
+        assert!(!redacted.secret_set());
+        let encoded = serde_json::to_string(&redacted).unwrap();
+        assert!(!encoded.contains("very-secret"));
+        assert!(!encoded.contains("\"token\""));
+    }
+
+    #[test]
+    fn config_validation_catches_missing_scope_and_credentials() {
+        let disabled = S3CacheConfig::default();
+        assert!(disabled.validate().is_ok());
+        let mut config = S3CacheConfig {
+            enabled: true,
+            ..S3CacheConfig::default()
+        };
+        assert!(config.validate().is_err());
+        config.bucket = "bucket".into();
+        config.access_key = "key".into();
+        config.secret_key = "secret".into();
+        config.hosts = vec!["bad host".into()];
+        assert!(config.validate().is_err());
+        config.hosts = vec!["*.example.test".into()];
+        assert!(config.validate().is_ok());
+        config.ttl_secs = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn disabled_config_does_not_build_a_cache() {
+        let config = S3CacheConfig {
+            enabled: false,
+            ..S3CacheConfig::default()
+        };
+        assert!(S3Cache::from_config(&config).unwrap().is_none());
+    }
 
     #[test]
     fn host_patterns_match() {
