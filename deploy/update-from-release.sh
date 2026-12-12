@@ -5,8 +5,13 @@ set -eu
 
 repo="herlangga72/pingora-proxy"
 asset="x86_64-v3"
+if [ -n "${TAG:-}" ]; then
+	endpoint="tags/${TAG}"
+else
+	endpoint="latest"
+fi
 url=$(
-	curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" |
+	curl -fsSL "https://api.github.com/repos/${repo}/releases/${endpoint}" |
 		grep -o "https://[^\"]*${asset}[^\"]*" |
 		grep -v '\.sha256$' |
 		head -1
