@@ -211,6 +211,27 @@ Compression:       off
 Alternate domain:  cdn.example.com
 ```
 
+The bucket policy only needs to trust the distribution:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {"Service": "cloudfront.amazonaws.com"},
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::my-proxy-cache/pingora-cache/*",
+      "Condition": {
+        "StringEquals": {
+          "AWS:SourceArn": "arn:aws:cloudfront::<account-id>:distribution/<distribution-id>"
+        }
+      }
+    }
+  ]
+}
+```
+
 Minimum IAM policy for the cache prefix:
 
 ```json

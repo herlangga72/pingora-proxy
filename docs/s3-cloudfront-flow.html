@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S3 + CloudFront cache flow</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --panel: #111a2e;
+    --panel-2: #16223b;
+    --line: #26344f;
+    --text: #e6edf7;
+    --muted: #93a4bd;
+    --cyan: #22d3ee;
+    --amber: #fbbf24;
+    --green: #34d399;
+    --violet: #a78bfa;
+    --red: #fb7185;
+    --slate: #94a3b8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(900px 500px at 15% -10%, #12314a 0%, transparent 60%),
+      radial-gradient(800px 500px at 95% 0%, #2a1f12 0%, transparent 55%),
+      var(--bg);
+    color: var(--text);
+    font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 34px 22px 60px; }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 11px; letter-spacing: .16em; text-transform: uppercase;
+    color: var(--cyan); font-weight: 700;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 12px var(--cyan); }
+  h1 { font-size: clamp(26px, 4vw, 40px); line-height: 1.1; margin: 12px 0 8px; letter-spacing: -.02em; }
+  .sub { color: var(--muted); max-width: 760px; font-size: 15px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px; margin-top: 16px;
+    padding: 6px 11px; border: 1px solid var(--line); border-radius: 999px;
+    background: rgba(17,26,46,.7); color: var(--muted); font-size: 12px;
+  }
+  .pill b { color: var(--text); font-weight: 600; }
+
+  .diagram {
+    margin-top: 26px; padding: 10px; border: 1px solid var(--line); border-radius: 18px;
+    background: linear-gradient(180deg, rgba(22,34,59,.75), rgba(11,18,32,.75));
+    overflow: hidden;
+  }
+  svg { display: block; width: 100%; height: auto; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 14px 2px 0; color: var(--muted); font-size: 12px; }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .sw { width: 10px; height: 10px; border-radius: 3px; }
+
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 24px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: linear-gradient(180deg, var(--panel-2), var(--panel));
+    border: 1px solid var(--line); border-radius: 14px; padding: 18px 18px 16px;
+  }
+  .card h3 { margin: 0 0 6px; font-size: 14px; letter-spacing: .01em; }
+  .card p { margin: 0; color: var(--muted); font-size: 13px; }
+  .num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; border-radius: 50%; margin-right: 8px;
+    font-size: 11px; font-weight: 800; color: #071018; background: var(--cyan);
+  }
+  .card.warm .num { background: var(--green); }
+  .card.hot .num { background: var(--amber); }
+  .card.cold .num { background: var(--violet); }
+
+  h2 { font-size: 16px; margin: 34px 0 12px; letter-spacing: .01em; }
+  .split { display: grid; grid-template-columns: 1.1fr .9fr; gap: 16px; }
+  @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+
+  pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  pre {
+    margin: 0; padding: 16px; overflow: auto; font-size: 12.5px; line-height: 1.7;
+    background: #0a1120; border: 1px solid var(--line); border-radius: 12px; color: #cfe0f5;
+  }
+  .k { color: var(--cyan); }
+  .g { color: var(--green); }
+  .a { color: var(--amber); }
+  .v { color: var(--violet); }
+  .m { color: var(--muted); }
+  .r { color: var(--red); }
+
+  .check { list-style: none; padding: 0; margin: 0; }
+  .check li { position: relative; padding: 9px 0 9px 26px; border-bottom: 1px dashed rgba(38,52,79,.7); color: var(--muted); font-size: 13px; }
+  .check li:last-child { border-bottom: 0; }
+  .check li::before {
+    content: ""; position: absolute; left: 4px; top: 15px; width: 9px; height: 9px;
+    border-radius: 2px; background: var(--green); box-shadow: 0 0 10px rgba(52,211,153,.45);
+  }
+  .check b { color: var(--text); font-weight: 600; }
+
+  .cost { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+  @media (max-width: 760px) { .cost { grid-template-columns: 1fr; } }
+  .cost .card { padding: 14px 16px; }
+  .cost .tag { font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+  .cost .val { font-size: 18px; font-weight: 700; margin-top: 4px; }
+  .cost .note { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  .note-box {
+    margin-top: 22px; padding: 14px 16px; border-left: 3px solid var(--amber);
+    background: rgba(251,191,36,.06); border-radius: 0 12px 12px 0; color: var(--muted); font-size: 13px;
+  }
+  .note-box b { color: var(--amber); }
+  footer { margin-top: 34px; color: #6f819c; font-size: 11.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="eyebrow"><span class="dot"></span> PingoraOS · L2 cache</div>
+  <h1>S3 + CloudFront flow</h1>
+  <p class="sub">
+    Selected static assets are uploaded to a private S3 bucket by the hub. Reuse goes
+    through CloudFront, so S3 egress stays at zero. There is no in-memory response cache
+    on the hub. Requests for scoped assets go straight to CloudFront.
+  </p>
+  <div class="pill"><b>Hub</b> 128.199.111.143 <span style="color:#4b5b74">|</span> <b>Object cap</b> 4 MiB compressed <span style="color:#4b5b74">|</span> <b>L1 cache</b> off</div>
+
+  <div class="diagram">
+    <svg viewBox="0 0 1180 640" role="img" aria-label="Request flow from client through the hub, CloudFront, S3, and the home origin">
+      <defs>
+        <marker id="arrow-cyan" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+          <path d="M0,0 L0,6 L9,3 z" fill="#22d3ee"/>
+        </marker>
+        <marker id="arrow-amber" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+          <path d="M0,0 L0,6 L9,3 z" fill="#fbbf24"/>
+        </marker>
+        <marker id="arrow-green" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+          <path d="M0,0 L0,6 L9,3 z" fill="#34d399"/>
+        </marker>
+        <marker id="arrow-violet" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+          <path d="M0,0 L0,6 L9,3 z" fill="#a78bfa"/>
+        </marker>
+        <marker id="arrow-slate" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+          <path d="M0,0 L0,6 L9,3 z" fill="#94a3b8"/>
+        </marker>
+        <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+          <feGaussianBlur stdDeviation="6" result="b"/>
+          <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter>
+      </defs>
+
+      <!-- lane labels -->
+      <text x="60" y="44" fill="#64748b" font-size="11" letter-spacing="2">CLIENT</text>
+      <text x="392" y="44" fill="#64748b" font-size="11" letter-spacing="2">HUB / PINGORA</text>
+      <text x="790" y="44" fill="#64748b" font-size="11" letter-spacing="2">AWS</text>
+
+      <!-- client -->
+      <rect x="40" y="250" width="190" height="120" rx="16" fill="#131e33" stroke="#334155" stroke-width="1.5"/>
+      <text x="135" y="292" text-anchor="middle" fill="#e2e8f0" font-size="16" font-weight="700">Browser</text>
+      <text x="135" y="314" text-anchor="middle" fill="#93a4bd" font-size="12">GET /assets/app.js</text>
+      <text x="135" y="336" text-anchor="middle" fill="#93a4bd" font-size="12">Accept-Encoding: zstd</text>
+
+      <!-- hub -->
+      <rect x="340" y="190" width="280" height="250" rx="18" fill="#0f2436" stroke="#22d3ee" stroke-width="1.6" filter="url(#glow)"/>
+      <text x="480" y="226" text-anchor="middle" fill="#67e8f9" font-size="17" font-weight="700">Pingora proxy</text>
+      <text x="480" y="250" text-anchor="middle" fill="#93a4bd" font-size="12">scope: host + path + extension</text>
+      <rect x="366" y="270" width="228" height="52" rx="10" fill="#0b1a2b" stroke="#1e4a63"/>
+      <text x="480" y="291" text-anchor="middle" fill="#cbd5e1" font-size="12">pick encoding for this client</text>
+      <text x="480" y="309" text-anchor="middle" fill="#67e8f9" font-size="12" font-family="ui-monospace, monospace">zstd | gzip | br | identity</text>
+      <rect x="366" y="334" width="228" height="52" rx="10" fill="#0b1a2b" stroke="#1e4a63"/>
+      <text x="480" y="355" text-anchor="middle" fill="#cbd5e1" font-size="12">no in-memory cache</text>
+      <text x="480" y="373" text-anchor="middle" fill="#fb7185" font-size="12">L1 bypassed for these paths</text>
+      <text x="480" y="414" text-anchor="middle" fill="#fbbf24" font-size="12">X-Cache: CDN on an L2 hit</text>
+
+      <!-- cloudfront -->
+      <rect x="760" y="96" width="250" height="118" rx="16" fill="#241d10" stroke="#fbbf24" stroke-width="1.6"/>
+      <text x="885" y="132" text-anchor="middle" fill="#fde68a" font-size="16" font-weight="700">CloudFront edge</text>
+      <text x="885" y="154" text-anchor="middle" fill="#d6c39b" font-size="12">Singapore PoP</text>
+      <text x="885" y="176" text-anchor="middle" fill="#d6c39b" font-size="12">caches by URL + encoding</text>
+      <text x="885" y="196" text-anchor="middle" fill="#fbbf24" font-size="11" font-family="ui-monospace, monospace">cdn.example.com</text>
+
+      <!-- s3 -->
+      <rect x="760" y="270" width="250" height="112" rx="16" fill="#0f241d" stroke="#34d399" stroke-width="1.6"/>
+      <text x="885" y="305" text-anchor="middle" fill="#a7f3d0" font-size="16" font-weight="700">S3 bucket</text>
+      <text x="885" y="327" text-anchor="middle" fill="#9bb8ad" font-size="12">private, OAC only</text>
+      <text x="885" y="349" text-anchor="middle" fill="#9bb8ad" font-size="12">one object per encoding</text>
+      <text x="885" y="369" text-anchor="middle" fill="#34d399" font-size="11" font-family="ui-monospace, monospace">prefix/host/hash/encoding</text>
+
+      <!-- origin -->
+      <rect x="760" y="452" width="250" height="112" rx="16" fill="#1d1733" stroke="#a78bfa" stroke-width="1.6"/>
+      <text x="885" y="487" text-anchor="middle" fill="#ddd6fe" font-size="16" font-weight="700">Home origin</text>
+      <text x="885" y="509" text-anchor="middle" fill="#b8b0cf" font-size="12">WireGuard 10.144.240.2</text>
+      <text x="885" y="531" text-anchor="middle" fill="#b8b0cf" font-size="12">cold object only</text>
+      <text x="885" y="551" text-anchor="middle" fill="#a78bfa" font-size="11" font-family="ui-monospace, monospace">identity response</text>
+
+      <!-- 1 client -> hub -->
+      <path d="M232 292 C280 292 292 292 338 292" stroke="#22d3ee" stroke-width="2" fill="none" marker-end="url(#arrow-cyan)"/>
+      <circle cx="285" cy="278" r="11" fill="#22d3ee"/>
+      <text x="285" y="282" text-anchor="middle" fill="#071018" font-size="11" font-weight="800">1</text>
+
+      <!-- 2 hub -> cloudfront (miss check) -->
+      <path d="M622 268 C690 230 710 180 758 160" stroke="#fbbf24" stroke-width="2" fill="none" marker-end="url(#arrow-amber)"/>
+      <circle cx="690" cy="214" r="11" fill="#fbbf24"/>
+      <text x="690" y="218" text-anchor="middle" fill="#241d10" font-size="11" font-weight="800">2</text>
+      <text x="676" y="196" text-anchor="middle" fill="#fbbf24" font-size="11">GET L2</text>
+
+      <!-- 3 cloudfront -> hub (hit) -->
+      <path d="M758 200 C712 240 690 262 624 276" stroke="#34d399" stroke-width="2" stroke-dasharray="6 5" fill="none" marker-end="url(#arrow-green)"/>
+      <text x="676" y="256" text-anchor="middle" fill="#34d399" font-size="11">hit: stream bytes</text>
+
+      <!-- 4 hub -> origin (miss) -->
+      <path d="M622 390 C690 430 710 476 758 500" stroke="#a78bfa" stroke-width="2" fill="none" marker-end="url(#arrow-violet)"/>
+      <circle cx="690" cy="444" r="11" fill="#a78bfa"/>
+      <text x="690" y="448" text-anchor="middle" fill="#1d1733" font-size="11" font-weight="800">4</text>
+      <text x="672" y="466" text-anchor="middle" fill="#a78bfa" font-size="11">miss: WG fetch</text>
+
+      <!-- 5 origin -> hub (bytes) -->
+      <path d="M758 524 C710 512 690 470 624 416" stroke="#a78bfa" stroke-width="2" stroke-dasharray="6 5" fill="none" marker-end="url(#arrow-violet)"/>
+      <text x="654" y="500" text-anchor="middle" fill="#a78bfa" font-size="11">compressed to client</text>
+
+      <!-- 6 hub -> s3 async put -->
+      <path d="M620 400 C700 400 720 356 758 336" stroke="#34d399" stroke-width="2" stroke-dasharray="3 5" fill="none" marker-end="url(#arrow-green)"/>
+      <circle cx="700" cy="374" r="11" fill="#34d399"/>
+      <text x="700" y="378" text-anchor="middle" fill="#071018" font-size="11" font-weight="800">5</text>
+      <text x="690" y="398" text-anchor="middle" fill="#34d399" font-size="11">async PUT</text>
+
+      <!-- cloudfront -> s3 origin -->
+      <path d="M885 216 L885 266" stroke="#34d399" stroke-width="2" marker-end="url(#arrow-green)"/>
+      <text x="946" y="246" text-anchor="middle" fill="#34d399" font-size="11">OAC GET</text>
+      <text x="946" y="262" text-anchor="middle" fill="#6ee7b7" font-size="10">S3 egress $0</text>
+
+      <!-- hub -> client (response) -->
+      <path d="M338 340 C292 340 280 340 234 340" stroke="#94a3b8" stroke-width="2" stroke-dasharray="5 5" fill="none" marker-end="url(#arrow-slate)"/>
+      <text x="285" y="360" text-anchor="middle" fill="#94a3b8" font-size="11">bytes + Age</text>
+
+      <!-- cost note -->
+      <text x="480" y="490" text-anchor="middle" fill="#6f819c" font-size="11">hub → client still uses DigitalOcean bandwidth</text>
+      <text x="480" y="512" text-anchor="middle" fill="#6f819c" font-size="11">S3 → CloudFront origin fetch is free</text>
+    </svg>
+  </div>
+  <div class="legend">
+    <span><i class="sw" style="background:var(--cyan)"></i> request path</span>
+    <span><i class="sw" style="background:var(--amber)"></i> CloudFront lookup</span>
+    <span><i class="sw" style="background:var(--green)"></i> cache hit / upload</span>
+    <span><i class="sw" style="background:var(--violet)"></i> cold origin fetch</span>
+    <span><i class="sw" style="background:var(--slate)"></i> response to client</span>
+  </div>
+
+  <div class="grid">
+    <div class="card warm">
+      <h3><span class="num">1</span>Request arrives</h3>
+      <p>Browser asks the hub for a static file. The proxy matches host, path prefix, and extension against the S3 scope. Outside that scope nothing changes.</p>
+    </div>
+    <div class="card hot">
+      <h3><span class="num">2</span>CloudFront lookup</h3>
+      <p>The hub builds a per-encoding object key and sends a GET to CloudFront. CloudFront serves from its edge or fetches the object from S3 through OAC.</p>
+    </div>
+    <div class="card">
+      <h3><span class="num">3</span>L2 hit</h3>
+      <p>CloudFront returns the compressed variant. The hub streams it to the client with <code>X-Cache: CDN</code> and <code>Age</code>. No S3 egress, no origin trip.</p>
+    </div>
+    <div class="card cold">
+      <h3><span class="num">4</span>Cold miss</h3>
+      <p>CloudFront returns 403/404. The hub fetches the file from the home origin over WireGuard, compresses it for the client, and streams it.</p>
+    </div>
+    <div class="card warm">
+      <h3><span class="num">5</span>Async upload</h3>
+      <p>While the client reads, the hub PUTs the compressed body to S3 under the same key. The client never waits for S3. The 4 MiB cap bounds memory.</p>
+    </div>
+    <div class="card hot">
+      <h3><span class="num">6</span>Next request</h3>
+      <p>The object now resolves through CloudFront. S3 stores it, CloudFront caches it, and the origin is not touched again until the TTL expires.</p>
+    </div>
+  </div>
+
+  <h2>Object key anatomy</h2>
+  <div class="split">
+    <pre><span class="m"># one object per encoding, no L1 copy</span>
+<span class="k">pingora-cache</span>/<span class="a">n8n.example.com</span>/<span class="g">9f3c1a7e2b5d4c60</span>/<span class="v">zstd</span>
+
+<span class="m"># hash input</span>
+sha256(<span class="a">host</span> <span class="m">\0</span> <span class="a">uri</span>)[..16]
+
+<span class="m"># variants</span>
+  <span class="v">zstd</span>      clients that accept zstd
+  <span class="v">gzip</span>      zstd-less browsers
+  <span class="v">br</span>        brotli-only clients
+  <span class="v">identity</span>  no compression</pre>
+    <div class="card">
+      <h3>Why per encoding</h3>
+      <p>The proxy already owns compression. The origin sends identity. The hub compresses once for the client and stores that exact byte stream, so CloudFront never has to transcode zstd for a browser that cannot read it.</p>
+      <p style="margin-top:10px">A response whose <code>Content-Encoding</code> does not match the key is ignored and refetched, so a misconfigured CloudFront cannot poison a client.</p>
+    </div>
+  </div>
+
+  <h2>CloudFront checklist</h2>
+  <div class="split">
+    <ul class="check">
+      <li><b>Origin</b> S3 REST endpoint, not the website endpoint</li>
+      <li><b>Origin access</b> OAC, bucket stays private</li>
+      <li><b>Viewer access</b> public, no signed URLs</li>
+      <li><b>Cache policy</b> forward <code>Accept-Encoding</code></li>
+      <li><b>Compression</b> off, the proxy stores each variant</li>
+      <li><b>Error caching</b> minimum TTL 0, new objects visible immediately</li>
+      <li><b>Alternate domain</b> <code>cdn.example.com</code> + ACM cert</li>
+      <li><b>Hub setting</b> <code>cdn_base_url = https://cdn.example.com</code></li>
+    </ul>
+    <div class="card">
+      <h3>Where the knobs live</h3>
+      <p>Admin UI → <b>S3 Cache</b>. The section is stored in the control-plane database and swapped live. No environment variables.</p>
+      <pre style="margin-top:12px"><span class="k">bucket</span>          my-proxy-cache
+<span class="k">region</span>          ap-southeast-1
+<span class="k">prefix</span>          pingora-cache
+<span class="k">cdn_base_url</span>    https://cdn.example.com
+<span class="k">hosts</span>           pdf.example.com, n8n.example.com
+<span class="k">extensions</span>      .js, .css, .woff2, .png
+<span class="k">ttl_secs</span>        86400
+<span class="k">max_object</span>      4 MiB</pre>
+    </div>
+  </div>
+
+  <h2>Cost shape</h2>
+  <div class="cost">
+    <div class="card">
+      <div class="tag">S3 → CloudFront</div>
+      <div class="val" style="color:var(--green)">$0 egress</div>
+      <div class="note">Origin fetches from S3 to CloudFront are free. S3 only bills storage and requests.</div>
+    </div>
+    <div class="card">
+      <div class="tag">CloudFront → hub</div>
+      <div class="val" style="color:var(--amber)">1 TB free / mo</div>
+      <div class="note">Only L2 misses reach CloudFront. The free tier covers typical static traffic.</div>
+    </div>
+    <div class="card">
+      <div class="tag">Hub → client</div>
+      <div class="val" style="color:var(--violet)">DO bandwidth</div>
+      <div class="note">Still the proxy's egress. This design removes S3 egress, not hub egress.</div>
+    </div>
+  </div>
+
+  <div class="note-box">
+    <b>No in-memory cache.</b> The hub is 453 MB. Scoped assets bypass L1 entirely and the
+    in-memory response cache defaults to off. A cold object is buffered only up to 4 MiB
+    while it is uploaded, then released.
+  </div>
+
+  <footer>PingoraOS · S3 L2 + CloudFront · generated 2026-12-12</footer>
+</div>
+</body>
+</html>
