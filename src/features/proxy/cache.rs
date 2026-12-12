@@ -1,6 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderName};
 use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -27,13 +28,19 @@ impl CachedEncoding {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "zstd" => Some(Self::Zstd),
-            "gzip" | "x-gzip" => Some(Self::Gzip),
-            "deflate" => Some(Self::Deflate),
-            "br" | "brotli" => Some(Self::Brotli),
-            "" | "identity" => Some(Self::Identity),
-            _ => None,
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("zstd") {
+            Some(Self::Zstd)
+        } else if value.eq_ignore_ascii_case("gzip") || value.eq_ignore_ascii_case("x-gzip") {
+            Some(Self::Gzip)
+        } else if value.eq_ignore_ascii_case("deflate") {
+            Some(Self::Deflate)
+        } else if value.eq_ignore_ascii_case("br") || value.eq_ignore_ascii_case("brotli") {
+            Some(Self::Brotli)
+        } else if value.is_empty() || value.eq_ignore_ascii_case("identity") {
+            Some(Self::Identity)
+        } else {
+            None
         }
     }
 
@@ -54,7 +61,8 @@ pub struct CachedResponse {
     pub body: Bytes,
     pub stored_at: Instant,
     expires_at: Instant,
-    last_used: Instant,
+    /// Monotonic access order used by the LRU index.
+    last_used: u64,
 }
 
 impl CachedResponse {
@@ -71,7 +79,7 @@ impl CachedResponse {
             body,
             stored_at,
             expires_at,
-            last_used: stored_at,
+            last_used: 0,
         }
     }
 
@@ -110,6 +118,10 @@ pub struct CacheStats {
 
 struct Inner {
     map: FxHashMap<String, CachedResponse>,
+    /// Access sequence -> cache key, so eviction is O(log n) instead of
+    /// scanning every entry on each insert.
+    lru: BTreeMap<u64, String>,
+    clock: u64,
     total: usize,
 }
 
@@ -145,6 +157,8 @@ impl ResponseCache {
             max_ttl,
             inner: Mutex::new(Inner {
                 map: FxHashMap::default(),
+                lru: BTreeMap::new(),
+                clock: 0,
                 total: 0,
             }),
             negative: RwLock::new(FxHashMap::default()),
@@ -225,13 +239,23 @@ impl ResponseCache {
             if expired {
                 if let Some(removed) = inner.map.remove(&key) {
                     inner.total = inner.total.saturating_sub(removed.body.len());
+                    inner.lru.remove(&removed.last_used);
                 }
                 continue;
             }
-            if let Some(entry) = inner.map.get_mut(&key) {
-                entry.last_used = now;
+            if inner.map.contains_key(&key) {
+                inner.clock += 1;
+                let sequence = inner.clock;
+                let (previous, response) = {
+                    let entry = inner.map.get_mut(&key).expect("key checked above");
+                    let previous = entry.last_used;
+                    entry.last_used = sequence;
+                    (previous, entry.clone())
+                };
+                inner.lru.remove(&previous);
+                inner.lru.insert(sequence, key);
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(entry.clone());
+                return Some(response);
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
@@ -253,7 +277,7 @@ impl ResponseCache {
             body: candidate.body.freeze(),
             stored_at: now,
             expires_at: now + ttl,
-            last_used: now,
+            last_used: 0,
         };
         self.insert_entry(&candidate.host, &candidate.uri, candidate.encoding, entry);
     }
@@ -279,18 +303,20 @@ impl ResponseCache {
             Err(poisoned) => poisoned.into_inner(),
         };
         let body_len = entry.body.len();
+        inner.clock += 1;
+        let sequence = inner.clock;
+        let mut entry = entry;
+        entry.last_used = sequence;
+        let lru_key = key.clone();
         let replaced = inner.map.insert(key, entry);
         if let Some(old) = replaced {
             inner.total = inner.total.saturating_sub(old.body.len());
+            inner.lru.remove(&old.last_used);
         }
+        inner.lru.insert(sequence, lru_key);
         inner.total = inner.total.saturating_add(body_len);
         while inner.total > self.max_bytes && inner.map.len() > 1 {
-            let Some(oldest) = inner
-                .map
-                .iter()
-                .min_by_key(|(_, value)| value.last_used)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some((_, oldest)) = inner.lru.pop_first() else {
                 break;
             };
             if let Some(removed) = inner.map.remove(&oldest) {
@@ -436,22 +462,31 @@ pub fn request_allows_cache(headers: &HeaderMap) -> bool {
         return false;
     }
     if let Some(value) = headers.get("pragma").and_then(|v| v.to_str().ok()) {
-        if value.to_ascii_lowercase().contains("no-cache") {
+        if contains_ignore_ascii_case(value, "no-cache") {
             return false;
         }
     }
     if let Some(value) = headers.get("cache-control").and_then(|v| v.to_str().ok()) {
-        let value = value.to_ascii_lowercase();
-        if value.contains("no-store") || value.contains("no-cache") {
+        if contains_ignore_ascii_case(value, "no-store")
+            || contains_ignore_ascii_case(value, "no-cache")
+        {
             return false;
         }
     }
     if let Some(value) = headers.get("accept").and_then(|v| v.to_str().ok()) {
-        if value.to_ascii_lowercase().contains("text/event-stream") {
+        if contains_ignore_ascii_case(value, "text/event-stream") {
             return false;
         }
     }
     true
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 #[derive(Default)]
@@ -470,14 +505,19 @@ fn directives(headers: &HeaderMap) -> Directives {
         };
         for part in value.split(',') {
             let mut bits = part.trim().splitn(2, '=');
-            let name = bits.next().unwrap_or("").trim().to_ascii_lowercase();
+            let name = bits.next().unwrap_or("").trim();
             let raw = bits.next().unwrap_or("").trim().trim_matches('"');
-            match name.as_str() {
-                "no-store" | "no-cache" | "private" => out.exclude = true,
-                "public" => out.public = true,
-                "s-maxage" => out.s_maxage = raw.parse().ok(),
-                "max-age" => out.max_age = raw.parse().ok(),
-                _ => {}
+            if name.eq_ignore_ascii_case("no-store")
+                || name.eq_ignore_ascii_case("no-cache")
+                || name.eq_ignore_ascii_case("private")
+            {
+                out.exclude = true;
+            } else if name.eq_ignore_ascii_case("public") {
+                out.public = true;
+            } else if name.eq_ignore_ascii_case("s-maxage") {
+                out.s_maxage = raw.parse().ok();
+            } else if name.eq_ignore_ascii_case("max-age") {
+                out.max_age = raw.parse().ok();
             }
         }
     }
@@ -515,8 +555,9 @@ pub fn response_policy(
         .and_then(|v| v.to_str().ok())
     {
         if content_type
-            .to_ascii_lowercase()
-            .starts_with("text/event-stream")
+            .get(..17)
+            .map(|prefix| prefix.eq_ignore_ascii_case("text/event-stream"))
+            .unwrap_or(false)
         {
             return None;
         }
@@ -743,5 +784,40 @@ mod tests {
         assert!(!cache.should_attempt("example.test", "/"));
         assert!(cache.should_attempt("example.test", "/other"));
         assert!(cache.should_attempt("other.test", "/"));
+    }
+
+    #[test]
+    fn evicts_least_recently_used_entry() {
+        let mut cache = test_cache();
+        cache.max_bytes = 250;
+        cache.max_object_bytes = 100;
+        let candidate = |uri: &str| CacheCandidate {
+            host: "example.test".into(),
+            uri: uri.into(),
+            encoding: CachedEncoding::Identity,
+            status: 200,
+            headers: vec![],
+            ttl: Duration::from_secs(60),
+            body: BytesMut::from(&[b'x'; 100][..]),
+            max_object: 1024,
+        };
+        cache.store(candidate("/a"));
+        cache.store(candidate("/b"));
+        // Touch /a so /b becomes the least recently used entry.
+        assert!(cache
+            .lookup("example.test", "/a", "identity", &[], true)
+            .is_some());
+        cache.store(candidate("/c"));
+
+        assert!(cache
+            .lookup("example.test", "/a", "identity", &[], true)
+            .is_some());
+        assert!(cache
+            .lookup("example.test", "/b", "identity", &[], true)
+            .is_none());
+        assert!(cache
+            .lookup("example.test", "/c", "identity", &[], true)
+            .is_some());
+        assert_eq!(cache.stats().evictions, 1);
     }
 }

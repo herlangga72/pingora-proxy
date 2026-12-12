@@ -82,11 +82,7 @@ async fn send_embedded_asset(
         .unwrap_or("");
     let compressible = data.len() >= 512 && compress::is_compressible(mime.as_ref());
     let encoding = if compressible {
-        compress::negotiate(
-            accept,
-            &["zstd".to_string(), "gzip".to_string(), "br".to_string()],
-            false,
-        )
+        compress::negotiate_strs(accept, &["zstd", "gzip", "br"], false)
     } else {
         None
     };

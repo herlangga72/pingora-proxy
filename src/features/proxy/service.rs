@@ -163,6 +163,45 @@ fn is_tag_header(name: &str) -> bool {
     name == "tag" || name.ends_with("-tag")
 }
 
+/// Case-insensitive substring test without the allocation of
+/// `to_ascii_lowercase`.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Ensure a `Vary` header advertises `Accept-Encoding` without allocating
+/// when it is already present.
+fn ensure_vary_accept_encoding(response: &mut ResponseHeader) -> Result<()> {
+    let has_accept_encoding = response
+        .headers
+        .get_all("vary")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("accept-encoding"))
+        });
+    if has_accept_encoding {
+        return Ok(());
+    }
+    let vary = response
+        .headers
+        .get("vary")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if vary.is_empty() {
+        response.insert_header("Vary", "Accept-Encoding")?;
+    } else {
+        response.insert_header("Vary", format!("{vary}, Accept-Encoding"))?;
+    }
+    Ok(())
+}
+
 fn redacted_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
@@ -754,31 +793,36 @@ impl ProxyHttp for BastionProxy {
             .and_then(|a| a.as_inet())
             .map(|a| a.ip().to_string())
             .unwrap_or_default();
-        let method = session.req_header().method.as_str().to_string();
-        let uri = session
-            .req_header()
-            .uri
-            .path_and_query()
-            .map(|p| p.as_str())
-            .unwrap_or("/")
-            .to_string();
-        ctx.trace = Some(TraceInfo {
-            id: self.conn_log.new_id(&client_ip),
-            node: self.conn_log.node().to_string(),
-            ts_unix: unix_secs(),
-            start: Instant::now(),
-            client: client_ip,
-            method: method.clone(),
-            scheme: if is_tls { "https" } else { "http" }.to_string(),
-            host: host.clone(),
-            uri: uri.clone(),
-            request_headers: redacted_headers(&session.req_header().headers),
-            response_headers: Vec::new(),
-            stripped_headers: Vec::new(),
-            upstream: String::new(),
-            status: 0,
-            compression: String::new(),
-        });
+        let method_owned = session.req_header().method.clone();
+        let method = method_owned.as_str();
+        // Building the trace copies headers and hashes a random nonce, so do
+        // it only for requests that will actually reach the connection log.
+        if self.conn_log.should_log() {
+            let uri = session
+                .req_header()
+                .uri
+                .path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/")
+                .to_string();
+            ctx.trace = Some(TraceInfo {
+                id: self.conn_log.new_id(&client_ip),
+                node: self.conn_log.node().to_string(),
+                ts_unix: unix_secs(),
+                start: Instant::now(),
+                client: client_ip.clone(),
+                method: method.to_string(),
+                scheme: if is_tls { "https" } else { "http" }.to_string(),
+                host: host.clone(),
+                uri,
+                request_headers: redacted_headers(&session.req_header().headers),
+                response_headers: Vec::new(),
+                stripped_headers: Vec::new(),
+                upstream: String::new(),
+                status: 0,
+                compression: String::new(),
+            });
+        }
 
         let is_admin = host_no_port.as_ref() == self.oauth.admin_host.as_str();
         let known_route = self.routes.load().contains_key(host_no_port.as_ref());
@@ -818,11 +862,6 @@ impl ProxyHttp for BastionProxy {
             if let Some(cfg) = routes.get(host_no_port.as_ref()) {
                 ctx.body_limit = cfg.max_body_size_mb.map(|m| m.saturating_mul(1024 * 1024));
                 ctx.body_bytes = 0;
-                let client_ip = session
-                    .client_addr()
-                    .and_then(|a| a.as_inet())
-                    .map(|a| a.ip().to_string())
-                    .unwrap_or_default();
 
                 // IP access control
                 if (!cfg.blocked_ips.is_empty() && cfg.blocked_ips.contains(&client_ip))
@@ -877,6 +916,13 @@ impl ProxyHttp for BastionProxy {
                     && (self.cache.enabled() || s3.is_some())
                     && cache::request_allows_cache(&session.req_header().headers)
                 {
+                    let uri = session
+                        .req_header()
+                        .uri
+                        .path_and_query()
+                        .map(|p| p.as_str())
+                        .unwrap_or("/")
+                        .to_string();
                     let accept = session
                         .req_header()
                         .headers
@@ -903,7 +949,7 @@ impl ProxyHttp for BastionProxy {
                                 trace.upstream = "cache".to_string();
                                 trace.compression = "cache".to_string();
                             }
-                            return serve_cached(session, &hit, &method, "HIT").await;
+                            return serve_cached(session, &hit, method, "HIT").await;
                         }
                     }
                     if method == "GET" {
@@ -927,7 +973,7 @@ impl ProxyHttp for BastionProxy {
                                     trace.upstream = label.to_ascii_lowercase();
                                     trace.compression = label.to_ascii_lowercase();
                                 }
-                                return serve_cached(session, &object, &method, label).await;
+                                return serve_cached(session, &object, method, label).await;
                             }
                         }
                     }
@@ -1239,15 +1285,15 @@ impl ProxyHttp for BastionProxy {
                 .headers
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
+                .unwrap_or("");
+            let content_is_compressible = compress::is_compressible(content_type);
             let already_encoded = upstream_response.headers.contains_key("content-encoding");
             let has_range = upstream_response.headers.contains_key("content-range");
             let no_transform = upstream_response
                 .headers
                 .get("cache-control")
                 .and_then(|v| v.to_str().ok())
-                .map(|v| v.to_ascii_lowercase().contains("no-transform"))
+                .map(|v| contains_ignore_ascii_case(v, "no-transform"))
                 .unwrap_or(false);
             let content_length = upstream_response
                 .headers
@@ -1258,29 +1304,25 @@ impl ProxyHttp for BastionProxy {
             // If the upstream sent zstd but the client cannot decode it, drop
             // the header, decode the body, and optionally re-encode to gzip
             // (preferred, much cheaper on the hub) or br.
-            let upstream_encoding = upstream_response
+            let upstream_is_zstd = upstream_response
                 .headers
                 .get("content-encoding")
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            if upstream_encoding.eq_ignore_ascii_case("zstd")
+                .map(|v| v.eq_ignore_ascii_case("zstd"))
+                .unwrap_or(false);
+            if upstream_is_zstd
                 && (200..300).contains(&status)
                 && session.req_header().method.as_str() != "HEAD"
             {
                 let client_accepts_zstd =
-                    compress::negotiate(accept, &["zstd".to_string()], false).is_some();
+                    compress::negotiate_strs(accept, &["zstd"], false).is_some();
                 if !client_accepts_zstd {
                     match compress::Decoder::new() {
                         Ok(decoder) => {
                             ctx.decoder = Some(decoder);
                             upstream_response.remove_header("content-length");
                             upstream_response.remove_header("content-encoding");
-                            let reencode = compress::negotiate(
-                                accept,
-                                &["gzip".to_string(), "br".to_string()],
-                                false,
-                            );
+                            let reencode = compress::negotiate_strs(accept, &["gzip", "br"], false);
                             if let Some(encoding) = reencode {
                                 if let Ok(encoder) = Encoder::new(encoding) {
                                     upstream_response
@@ -1293,20 +1335,7 @@ impl ProxyHttp for BastionProxy {
                             } else if let Some(trace) = ctx.trace.as_mut() {
                                 trace.compression = "zstd->identity".to_string();
                             }
-                            let vary = upstream_response
-                                .headers
-                                .get("vary")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("")
-                                .to_string();
-                            if !vary.to_ascii_lowercase().contains("accept-encoding") {
-                                let vary = if vary.is_empty() {
-                                    "Accept-Encoding".to_string()
-                                } else {
-                                    format!("{vary}, Accept-Encoding")
-                                };
-                                upstream_response.insert_header("Vary", vary)?;
-                            }
+                            ensure_vary_accept_encoding(upstream_response)?;
                         }
                         Err(err) => log::error!("cannot create zstd decoder: {err}"),
                     }
@@ -1318,26 +1347,14 @@ impl ProxyHttp for BastionProxy {
                 && !has_range
                 && !no_transform
                 && !small_body
-                && compress::is_compressible(&content_type);
+                && content_is_compressible;
             if compressible {
                 if let Some(encoding) = compress::negotiate(accept, &cfg.compression, cfg.gzip) {
                     let zstd_level = compress::zstd_level_for(content_length);
                     if let Ok(encoder) = Encoder::new_with_zstd_level(encoding, zstd_level) {
                         upstream_response.remove_header("content-length");
                         upstream_response.insert_header("Content-Encoding", encoding.as_str())?;
-                        let vary = upstream_response
-                            .headers
-                            .get("vary")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
-                        if !vary.to_ascii_lowercase().contains("accept-encoding") {
-                            let vary = if vary.is_empty() {
-                                "Accept-Encoding".to_string()
-                            } else {
-                                format!("{vary}, Accept-Encoding")
-                            };
-                            upstream_response.insert_header("Vary", vary)?;
-                        }
+                        ensure_vary_accept_encoding(upstream_response)?;
                         ctx.compressor = Some(encoder);
                         if let Some(trace) = ctx.trace.as_mut() {
                             trace.compression = encoding.as_str().to_string();
@@ -1349,27 +1366,34 @@ impl ProxyHttp for BastionProxy {
         let status = upstream_response.status.as_u16();
         let names: Vec<http::HeaderName> = upstream_response.headers.keys().cloned().collect();
         for name in names {
-            let lower = name.as_str().to_ascii_lowercase();
-            let value = upstream_response
-                .headers
-                .get(&name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            if self.strip_headers.contains(&lower) || is_tag_header(&lower) {
+            // `HeaderName` is already normalized to lowercase, so no
+            // per-header allocation is needed to test the strip list.
+            let lower = name.as_str();
+            if self.strip_headers.contains(lower) || is_tag_header(lower) {
                 if let Some(trace) = ctx.trace.as_mut() {
-                    trace.stripped_headers.push((lower.clone(), value));
+                    let value = upstream_response
+                        .headers
+                        .get(&name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    trace.stripped_headers.push((lower.to_string(), value));
                 }
-                upstream_response.remove_header(name.as_str());
+                upstream_response.remove_header(lower);
                 continue;
             }
             if let Some(trace) = ctx.trace.as_mut() {
+                let value = upstream_response
+                    .headers
+                    .get(&name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
                 trace.response_headers.push((
-                    lower,
-                    if header_is_sensitive(&name.as_str().to_ascii_lowercase()) {
+                    lower.to_string(),
+                    if header_is_sensitive(lower) {
                         "<redacted>".to_string()
                     } else {
-                        value
+                        value.to_string()
                     },
                 ));
             }

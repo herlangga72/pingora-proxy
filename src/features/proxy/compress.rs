@@ -24,16 +24,24 @@ impl Encoding {
 }
 
 fn parse_encoding(name: &str) -> Option<Encoding> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "gzip" | "x-gzip" => Some(Encoding::Gzip),
-        "deflate" => Some(Encoding::Deflate),
-        "br" | "brotli" => Some(Encoding::Brotli),
-        "zstd" => Some(Encoding::Zstd),
-        _ => None,
+    let name = name.trim();
+    if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
+        Some(Encoding::Gzip)
+    } else if name.eq_ignore_ascii_case("deflate") {
+        Some(Encoding::Deflate)
+    } else if name.eq_ignore_ascii_case("br") || name.eq_ignore_ascii_case("brotli") {
+        Some(Encoding::Brotli)
+    } else if name.eq_ignore_ascii_case("zstd") {
+        Some(Encoding::Zstd)
+    } else {
+        None
     }
 }
 
-fn configured_encodings(configured: &[String], gzip: bool) -> Vec<Encoding> {
+fn configured_encodings<'a, I>(configured: I, gzip: bool) -> Vec<Encoding>
+where
+    I: IntoIterator<Item = &'a str>,
+{
     let mut out = Vec::new();
     for item in configured {
         if let Some(enc) = parse_encoding(item) {
@@ -51,6 +59,18 @@ fn configured_encodings(configured: &[String], gzip: bool) -> Vec<Encoding> {
 /// Pick the best mutually supported encoding. The route's order is used as a
 /// tie-breaker after the client's q-values.
 pub fn negotiate(accept: &str, configured: &[String], gzip: bool) -> Option<Encoding> {
+    negotiate_with(accept, configured.iter().map(String::as_str), gzip)
+}
+
+/// Allocation-free variant for call sites that only need a fixed list.
+pub fn negotiate_strs(accept: &str, configured: &[&str], gzip: bool) -> Option<Encoding> {
+    negotiate_with(accept, configured.iter().copied(), gzip)
+}
+
+fn negotiate_with<'a, I>(accept: &str, configured: I, gzip: bool) -> Option<Encoding>
+where
+    I: IntoIterator<Item = &'a str>,
+{
     let allowed = configured_encodings(configured, gzip);
     if allowed.is_empty() {
         return None;
@@ -147,10 +167,7 @@ impl Encoder {
         Self::new_with_zstd_level(encoding, zstd_level())
     }
 
-    pub fn new_with_zstd_level(
-        encoding: Encoding,
-        zstd_level: i32,
-    ) -> std::io::Result<Self> {
+    pub fn new_with_zstd_level(encoding: Encoding, zstd_level: i32) -> std::io::Result<Self> {
         let inner = match encoding {
             Encoding::Gzip => Inner::Gzip(GzEncoder::new(
                 Vec::with_capacity(OUT_RESERVE),
@@ -291,21 +308,35 @@ impl Decoder {
 /// Compression is only useful for text-like responses. Images, video, archives,
 /// and already-encoded bodies are left untouched.
 pub fn is_compressible(content_type: &str) -> bool {
-    let ct = content_type.to_ascii_lowercase();
+    let ct = content_type.trim();
     if ct.is_empty() {
         return true;
     }
     // Never buffer an event stream. Compression wants to fill a block before
     // emitting, which would stall token-by-token responses.
-    if ct.starts_with("text/event-stream") {
+    if ct
+        .get(..17)
+        .map(|prefix| prefix.eq_ignore_ascii_case("text/event-stream"))
+        .unwrap_or(false)
+    {
         return false;
     }
-    ct.starts_with("text/")
-        || ct.contains("json")
-        || ct.contains("javascript")
-        || ct.contains("xml")
-        || ct.contains("svg")
-        || ct.contains("wasm")
+    ct.get(..5)
+        .map(|prefix| prefix.eq_ignore_ascii_case("text/"))
+        .unwrap_or(false)
+        || contains_ignore_ascii_case(ct, "json")
+        || contains_ignore_ascii_case(ct, "javascript")
+        || contains_ignore_ascii_case(ct, "xml")
+        || contains_ignore_ascii_case(ct, "svg")
+        || contains_ignore_ascii_case(ct, "wasm")
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 #[cfg(test)]

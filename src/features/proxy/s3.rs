@@ -864,8 +864,8 @@ impl S3Cache {
 
 fn predicted_encoding(cfg: &UpstreamConfig, accept: &str) -> CachedEncoding {
     let negotiated = if cfg.wireguard {
-        compress::negotiate(accept, &["zstd".to_string()], false)
-            .or_else(|| compress::negotiate(accept, &["gzip".to_string(), "br".to_string()], false))
+        compress::negotiate_strs(accept, &["zstd"], false)
+            .or_else(|| compress::negotiate_strs(accept, &["gzip", "br"], false))
     } else {
         compress::negotiate(accept, &cfg.compression, cfg.gzip)
     };

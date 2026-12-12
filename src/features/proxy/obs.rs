@@ -93,6 +93,20 @@ impl ConnectionLogger {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Decide once, on the request path, whether this request is logged.
+    /// Sampling lives here so callers can skip building the trace entirely
+    /// for disabled or sampled-out requests.
+    pub fn should_log(&self) -> bool {
+        if self.tx.is_none() {
+            return false;
+        }
+        if self.sample > 1 {
+            let counter = self.counter.fetch_add(1, Ordering::Relaxed);
+            return counter.is_multiple_of(self.sample);
+        }
+        true
+    }
+
     /// Opaque, non-reversible lookup key. A random nonce prevents correlation
     /// from the hash alone; the private log row is what makes it analyzable.
     pub fn new_id(&self, client: &str) -> String {
@@ -114,12 +128,6 @@ impl ConnectionLogger {
     /// Enqueue without blocking the request path. If the writer cannot keep
     /// up, the entry is dropped and counted instead of adding latency.
     pub fn write(&self, entry: serde_json::Value) {
-        if self.sample > 1 {
-            let counter = self.counter.fetch_add(1, Ordering::Relaxed);
-            if !counter.is_multiple_of(self.sample) {
-                return;
-            }
-        }
         let Some(tx) = self.tx.as_ref() else {
             return;
         };
