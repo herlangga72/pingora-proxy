@@ -9,6 +9,7 @@ use crate::features::proxy::cache::{
 };
 use crate::features::proxy::compress::{self, Encoder};
 use crate::features::proxy::obs::{unix_secs, ConnectionLogger};
+use crate::features::proxy::s3::S3Cache;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -395,6 +396,7 @@ async fn serve_cached(
     session: &mut Session,
     cached: &CachedResponse,
     method: &str,
+    cache_label: &str,
 ) -> Result<bool> {
     if let Some(etag) = cached.header("etag") {
         if let Some(if_none_match) = session
@@ -422,7 +424,7 @@ async fn serve_cached(
         let _ = resp.append_header(name.to_string(), value.to_string());
     }
     resp.insert_header("Content-Length", cached.body.len().to_string())?;
-    resp.insert_header("X-Cache", "HIT")?;
+    resp.insert_header("X-Cache", cache_label)?;
     resp.insert_header("Age", cached.stored_at.elapsed().as_secs().to_string())?;
     let head = method.eq_ignore_ascii_case("HEAD");
     session
@@ -453,6 +455,7 @@ pub struct BastionProxy {
     nodes: NodeRegistry,
     conn_log: ConnectionLogger,
     cache: ResponseCache,
+    s3: Option<Arc<S3Cache>>,
     strip_headers: FxHashSet<String>,
     log_bodies: bool,
 }
@@ -495,6 +498,7 @@ impl BastionProxy {
             nodes: NodeRegistry::load_with_db(nodes_path, db),
             conn_log: ConnectionLogger::from_env(),
             cache: ResponseCache::from_env(),
+            s3: S3Cache::from_env(),
             strip_headers,
             log_bodies: std::env::var("CONNECTION_LOG_BODIES")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
@@ -513,6 +517,9 @@ impl BastionProxy {
             candidate.body.extend_from_slice(body);
         }
         if end_of_stream {
+            if let Some(s3) = &self.s3 {
+                s3.enqueue_put(&candidate);
+            }
             self.cache.store(candidate);
         } else {
             ctx.cache_candidate = Some(candidate);
@@ -621,6 +628,21 @@ impl BastionProxy {
         out.push_str("# HELP pingora_cache_bytes Cached response bytes.\n");
         out.push_str("# TYPE pingora_cache_bytes gauge\n");
         out.push_str(&format!("pingora_cache_bytes {}\n", cache_stats.bytes));
+        if let Some(s3) = &self.s3 {
+            let stats = s3.stats();
+            out.push_str("# HELP pingora_s3_cache_hits_total S3 L2 cache hits.\n");
+            out.push_str("# TYPE pingora_s3_cache_hits_total counter\n");
+            out.push_str(&format!("pingora_s3_cache_hits_total {}\n", stats.hits));
+            out.push_str("# HELP pingora_s3_cache_misses_total S3 L2 cache misses.\n");
+            out.push_str("# TYPE pingora_s3_cache_misses_total counter\n");
+            out.push_str(&format!("pingora_s3_cache_misses_total {}\n", stats.misses));
+            out.push_str("# HELP pingora_s3_cache_puts_total S3 uploads completed.\n");
+            out.push_str("# TYPE pingora_s3_cache_puts_total counter\n");
+            out.push_str(&format!("pingora_s3_cache_puts_total {}\n", stats.puts));
+            out.push_str("# HELP pingora_s3_cache_errors_total S3 request errors.\n");
+            out.push_str("# TYPE pingora_s3_cache_errors_total counter\n");
+            out.push_str(&format!("pingora_s3_cache_errors_total {}\n", stats.errors));
+        }
         out.push_str(
             "# HELP pingora_connection_log_dropped_total Dropped connection log entries.\n",
         );
@@ -830,8 +852,7 @@ impl ProxyHttp for BastionProxy {
                 }
 
                 if (method == "GET" || method == "HEAD")
-                    && self.cache.enabled()
-                    && self.cache.should_attempt(host_no_port.as_ref(), &uri)
+                    && (self.cache.enabled() || self.s3.is_some())
                     && cache::request_allows_cache(&session.req_header().headers)
                 {
                     let accept = session
@@ -840,24 +861,59 @@ impl ProxyHttp for BastionProxy {
                         .get("accept-encoding")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
-                    if let Some(hit) = self.cache.lookup(
-                        host_no_port.as_ref(),
-                        &uri,
-                        accept,
-                        &cfg.compression,
-                        cfg.gzip,
-                    ) {
-                        if let Some(trace) = ctx.trace.as_mut() {
-                            trace.status = hit.status;
-                            trace.upstream = "cache".to_string();
-                            trace.compression = "cache".to_string();
+                    let memory_allowed = self.cache.enabled()
+                        && self.cache.should_attempt(host_no_port.as_ref(), &uri);
+                    if memory_allowed {
+                        if let Some(hit) = self.cache.lookup(
+                            host_no_port.as_ref(),
+                            &uri,
+                            accept,
+                            &cfg.compression,
+                            cfg.gzip,
+                        ) {
+                            if let Some(trace) = ctx.trace.as_mut() {
+                                trace.status = hit.status;
+                                trace.upstream = "cache".to_string();
+                                trace.compression = "cache".to_string();
+                            }
+                            return serve_cached(session, &hit, &method, "HIT").await;
                         }
-                        return serve_cached(session, &hit, &method).await;
                     }
-                    ctx.cache_request = Some(CacheRequest {
-                        host: host_no_port.to_string(),
-                        uri: uri.clone(),
-                    });
+                    if method == "GET" {
+                        if let Some(s3) = &self.s3 {
+                            if let Some(object) =
+                                s3.fetch(host_no_port.as_ref(), &uri, accept, cfg).await
+                            {
+                                let encoding = object
+                                    .header("content-encoding")
+                                    .and_then(CachedEncoding::parse)
+                                    .unwrap_or(CachedEncoding::Identity);
+                                self.cache.insert(
+                                    host_no_port.as_ref(),
+                                    &uri,
+                                    encoding,
+                                    object.clone(),
+                                );
+                                if let Some(trace) = ctx.trace.as_mut() {
+                                    trace.status = object.status;
+                                    trace.upstream = "s3".to_string();
+                                    trace.compression = "s3".to_string();
+                                }
+                                return serve_cached(session, &object, &method, "S3").await;
+                            }
+                        }
+                    }
+                    let s3_allowed = self
+                        .s3
+                        .as_ref()
+                        .map(|s3| s3.matches(host_no_port.as_ref(), path))
+                        .unwrap_or(false);
+                    if memory_allowed || s3_allowed {
+                        ctx.cache_request = Some(CacheRequest {
+                            host: host_no_port.to_string(),
+                            uri: uri.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -1306,12 +1362,18 @@ impl ProxyHttp for BastionProxy {
                 method,
             ) {
                 Some(ttl) => {
+                    let max_object = self.cache.max_object_bytes().max(
+                        self.s3
+                            .as_ref()
+                            .map(|s3| s3.max_object_bytes())
+                            .unwrap_or(0),
+                    );
                     let too_large = upstream_response
                         .headers
                         .get("content-length")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.parse::<u64>().ok())
-                        .map(|len| len > self.cache.max_object_bytes() as u64)
+                        .map(|len| len > max_object as u64)
                         .unwrap_or(false);
                     if !too_large {
                         let encoding = match upstream_response
@@ -1333,7 +1395,7 @@ impl ProxyHttp for BastionProxy {
                             headers: cache::store_headers(&upstream_response.headers),
                             ttl,
                             body: BytesMut::new(),
-                            max_object: self.cache.max_object_bytes(),
+                            max_object,
                         });
                     }
                 }

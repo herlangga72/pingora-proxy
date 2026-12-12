@@ -151,6 +151,60 @@ CONNECTION_LOG_QUEUE=8192
 # CONNECTION_LOG_SAMPLE=10
 ```
 
+### S3 L2 cache
+
+Selected static responses can be copied to S3 and served from S3 when the
+in-memory cache misses. The home origin is then only hit on a cold cache.
+
+```ini
+S3_CACHE_ENABLED=1
+S3_CACHE_BUCKET=my-proxy-cache
+S3_CACHE_REGION=ap-southeast-1
+S3_CACHE_PREFIX=pingora-cache
+S3_CACHE_HOSTS=pdf.example.com,n8n.example.com
+S3_CACHE_PATHS=/assets,/public/static
+S3_CACHE_EXTENSIONS=.js,.css,.woff2,.png
+S3_CACHE_TTL_SECS=86400
+S3_CACHE_MAX_OBJECT_BYTES=8388608
+AWS_ACCESS_KEY_ID=<cache-writer-key>
+AWS_SECRET_ACCESS_KEY=<cache-writer-secret>
+```
+
+The request path is memory cache, then S3, then origin. Only responses that
+already pass the cache policy are uploaded. Each content encoding is stored as
+a separate object. Uploads run asynchronously and never delay the client
+response. A short negative cache prevents a cold asset from causing an S3
+request storm.
+
+Minimum IAM policy for the cache prefix:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": "arn:aws:s3:::my-proxy-cache/pingora-cache/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::my-proxy-cache",
+      "Condition": {
+        "StringLike": {"s3:prefix": ["pingora-cache/*"]}
+      }
+    }
+  ]
+}
+```
+
+`s3:ListBucket` makes a missing object return `404` instead of `403`. The proxy
+treats both as a miss. S3 storage and egress are billed by AWS, so keep the
+bucket in the same region as the proxy. S3 metrics are exposed as
+`pingora_s3_cache_hits_total`, `pingora_s3_cache_misses_total`,
+`pingora_s3_cache_puts_total`, and `pingora_s3_cache_errors_total`.
+
 ### Add a node
 
 1. Open **Edge Nodes → Add Node**.

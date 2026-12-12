@@ -58,6 +58,28 @@ pub struct CachedResponse {
 }
 
 impl CachedResponse {
+    pub fn new(
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+        stored_at: Instant,
+        expires_at: Instant,
+    ) -> Self {
+        Self {
+            status,
+            headers,
+            body,
+            stored_at,
+            expires_at,
+            last_used: stored_at,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn expires_at(&self) -> Instant {
+        self.expires_at
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -225,10 +247,6 @@ impl ResponseCache {
             return;
         }
         let now = Instant::now();
-        let key = cache_key(&candidate.host, &candidate.uri, candidate.encoding);
-        if let Ok(mut negative) = self.negative.write() {
-            negative.remove(&url_hash(&candidate.host, &candidate.uri));
-        }
         let entry = CachedResponse {
             status: candidate.status,
             headers: candidate.headers,
@@ -237,6 +255,25 @@ impl ResponseCache {
             expires_at: now + ttl,
             last_used: now,
         };
+        self.insert_entry(&candidate.host, &candidate.uri, candidate.encoding, entry);
+    }
+
+    /// Insert an already-decoded response, used to promote S3 hits into L1.
+    pub fn insert(&self, host: &str, uri: &str, encoding: CachedEncoding, entry: CachedResponse) {
+        if !self.enabled
+            || entry.body.len() > self.max_object_bytes
+            || entry.expires_at <= Instant::now()
+        {
+            return;
+        }
+        self.insert_entry(host, uri, encoding, entry);
+    }
+
+    fn insert_entry(&self, host: &str, uri: &str, encoding: CachedEncoding, entry: CachedResponse) {
+        let key = cache_key(host, uri, encoding);
+        if let Ok(mut negative) = self.negative.write() {
+            negative.remove(&url_hash(host, uri));
+        }
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -288,7 +325,7 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn url_hash(host: &str, uri: &str) -> u64 {
+pub(crate) fn url_hash(host: &str, uri: &str) -> u64 {
     let mut hasher = rustc_hash::FxHasher::default();
     host.hash(&mut hasher);
     uri.hash(&mut hasher);
@@ -299,7 +336,11 @@ fn cache_key(host: &str, uri: &str, encoding: CachedEncoding) -> String {
     format!("{host}\u{1f}{uri}\u{1f}{}", encoding.as_str())
 }
 
-fn candidate_encodings(configured: &[String], gzip: bool, accept: &str) -> Vec<CachedEncoding> {
+pub(crate) fn candidate_encodings(
+    configured: &[String],
+    gzip: bool,
+    accept: &str,
+) -> Vec<CachedEncoding> {
     let mut out: Vec<CachedEncoding> = Vec::with_capacity(5);
     for item in configured {
         if let Some(encoding) = CachedEncoding::parse(item) {
@@ -654,6 +695,37 @@ mod tests {
         assert_eq!(hit.body, Bytes::from_static(b"hello"));
         assert!(cache
             .lookup("example.test", "/a.js", "gzip", &["zstd".into()], false)
+            .is_none());
+    }
+
+    #[test]
+    fn inserted_responses_are_promoted_and_can_expire() {
+        let cache = ResponseCache::from_env();
+        let now = Instant::now();
+        cache.insert(
+            "example.test",
+            "/b.js",
+            CachedEncoding::Gzip,
+            CachedResponse::new(
+                200,
+                vec![("content-encoding".into(), "gzip".into())],
+                Bytes::from_static(b"promoted"),
+                now,
+                now + Duration::from_secs(60),
+            ),
+        );
+        let hit = cache
+            .lookup("example.test", "/b.js", "gzip", &["gzip".into()], false)
+            .expect("promoted hit");
+        assert_eq!(hit.body, Bytes::from_static(b"promoted"));
+        cache.insert(
+            "example.test",
+            "/stale.js",
+            CachedEncoding::Gzip,
+            CachedResponse::new(200, vec![], Bytes::from_static(b"stale"), now, now),
+        );
+        assert!(cache
+            .lookup("example.test", "/stale.js", "gzip", &["gzip".into()], false)
             .is_none());
     }
 

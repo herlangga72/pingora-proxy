@@ -1,0 +1,835 @@
+use crate::core::config::UpstreamConfig;
+use crate::features::proxy::cache::{self, CachedEncoding, CachedResponse};
+use crate::features::proxy::compress::{self, Encoding};
+use bytes::Bytes;
+use hmac::{Hmac, Mac};
+use http::Method;
+use rustc_hash::{FxHashMap, FxHashSet};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+type HmacSha256 = Hmac<Sha256>;
+
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+#[derive(Clone, Copy, Default)]
+pub struct S3Stats {
+    pub hits: u64,
+    pub misses: u64,
+    pub puts: u64,
+    pub errors: u64,
+}
+
+#[derive(Clone)]
+struct S3Config {
+    bucket: String,
+    region: String,
+    prefix: String,
+    endpoint: Option<String>,
+    path_style: bool,
+    access_key: String,
+    secret_key: String,
+    session_token: Option<String>,
+    ttl: Duration,
+    max_object_bytes: usize,
+    hosts: Vec<String>,
+    path_prefixes: Vec<String>,
+    extensions: Vec<String>,
+}
+
+pub struct S3Cache {
+    config: S3Config,
+    http: reqwest::Client,
+    backoff: Mutex<FxHashMap<u64, Instant>>,
+    inflight: Mutex<FxHashSet<String>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    puts: AtomicU64,
+    errors: AtomicU64,
+}
+
+impl S3Cache {
+    pub fn from_env() -> Option<Arc<Self>> {
+        if !env_flag("S3_CACHE_ENABLED") {
+            return None;
+        }
+        let bucket = env_string("S3_CACHE_BUCKET").unwrap_or_default();
+        let access_key = env_string("S3_CACHE_ACCESS_KEY")
+            .or_else(|| env_string("AWS_ACCESS_KEY_ID"))
+            .unwrap_or_default();
+        let secret_key = env_string("S3_CACHE_SECRET_KEY")
+            .or_else(|| env_string("AWS_SECRET_ACCESS_KEY"))
+            .unwrap_or_default();
+        let hosts = parse_list("S3_CACHE_HOSTS")
+            .into_iter()
+            .map(|host| host.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        if bucket.is_empty() || access_key.is_empty() || secret_key.is_empty() || hosts.is_empty() {
+            log::error!(
+                "S3 cache disabled: S3_CACHE_BUCKET, S3_CACHE_HOSTS, and AWS credentials are required"
+            );
+            return None;
+        }
+        let region = env_string("S3_CACHE_REGION")
+            .or_else(|| env_string("AWS_REGION"))
+            .unwrap_or_else(|| "ap-southeast-1".to_string());
+        let prefix = sanitize_prefix(
+            &env_string("S3_CACHE_PREFIX").unwrap_or_else(|| "pingora-cache".to_string()),
+        );
+        let endpoint = env_string("S3_CACHE_ENDPOINT").filter(|value| !value.is_empty());
+        let path_style = env_flag("S3_CACHE_PATH_STYLE")
+            || endpoint
+                .as_ref()
+                .map(|value| !value.contains("amazonaws.com"))
+                .unwrap_or(false);
+        let ttl =
+            Duration::from_secs(env_usize("S3_CACHE_TTL_SECS", 86_400).clamp(1, 7 * 86_400) as u64);
+        let max_object_bytes = env_usize("S3_CACHE_MAX_OBJECT_BYTES", 8 * 1024 * 1024)
+            .clamp(64 * 1024, 64 * 1024 * 1024);
+        let path_prefixes = parse_list("S3_CACHE_PATHS")
+            .into_iter()
+            .map(|value| {
+                if value.starts_with('/') {
+                    value
+                } else {
+                    format!("/{value}")
+                }
+            })
+            .collect::<Vec<_>>();
+        let extensions = parse_list("S3_CACHE_EXTENSIONS")
+            .into_iter()
+            .map(|value| {
+                let value = value.to_ascii_lowercase();
+                if value.starts_with('.') {
+                    value
+                } else {
+                    format!(".{value}")
+                }
+            })
+            .collect::<Vec<_>>();
+        let config = S3Config {
+            bucket,
+            region,
+            prefix,
+            endpoint,
+            path_style,
+            access_key,
+            secret_key,
+            session_token: env_string("AWS_SESSION_TOKEN").filter(|value| !value.is_empty()),
+            ttl,
+            max_object_bytes,
+            hosts,
+            path_prefixes,
+            extensions,
+        };
+        log::info!(
+            "S3 cache enabled: bucket={} region={} hosts={} paths={} extensions={}",
+            config.bucket,
+            config.region,
+            config.hosts.join(","),
+            if config.path_prefixes.is_empty() {
+                "*".to_string()
+            } else {
+                config.path_prefixes.join(",")
+            },
+            if config.extensions.is_empty() {
+                "*".to_string()
+            } else {
+                config.extensions.join(",")
+            }
+        );
+        Self::new(config).ok().map(Arc::new)
+    }
+
+    fn new(config: S3Config) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(900))
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            config,
+            http,
+            backoff: Mutex::new(FxHashMap::default()),
+            inflight: Mutex::new(FxHashSet::default()),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            puts: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+        })
+    }
+
+    pub fn matches(&self, host: &str, path: &str) -> bool {
+        if !self
+            .config
+            .hosts
+            .iter()
+            .any(|pattern| host_matches(pattern, host))
+        {
+            return false;
+        }
+        if !self.config.path_prefixes.is_empty()
+            && !self
+                .config
+                .path_prefixes
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        {
+            return false;
+        }
+        if !self.config.extensions.is_empty()
+            && !self
+                .config
+                .extensions
+                .iter()
+                .any(|extension| path_ends_with_ignore_case(path, extension))
+        {
+            return false;
+        }
+        true
+    }
+
+    pub async fn fetch(
+        &self,
+        host: &str,
+        uri: &str,
+        accept: &str,
+        cfg: &UpstreamConfig,
+    ) -> Option<CachedResponse> {
+        let path = uri.split('?').next().unwrap_or(uri);
+        if !self.matches(host, path) {
+            return None;
+        }
+        let url_key = cache::url_hash(host, uri);
+        if self.in_backoff(url_key) {
+            return None;
+        }
+        let preferred = predicted_encoding(cfg, accept);
+        let key = self.object_key(host, uri, preferred);
+        match self.get_object(&key).await {
+            Ok(Some(object)) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(object);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                log::warn!("S3 GET failed for {key}: {error}");
+                self.set_backoff(url_key, Duration::from_secs(30));
+                return None;
+            }
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.set_backoff(url_key, Duration::from_secs(5));
+        None
+    }
+
+    /// Schedule an upload without blocking the response path. Duplicate
+    /// uploads of the same key are collapsed.
+    pub fn enqueue_put(self: &Arc<Self>, candidate: &cache::CacheCandidate) {
+        if candidate.status != 200 || candidate.body.len() > self.config.max_object_bytes {
+            return;
+        }
+        let path = candidate.uri.split('?').next().unwrap_or(&candidate.uri);
+        if !self.matches(&candidate.host, path) {
+            return;
+        }
+        let key = self.object_key(&candidate.host, &candidate.uri, candidate.encoding);
+        {
+            let mut inflight = match self.inflight.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if !inflight.insert(key.clone()) {
+                return;
+            }
+        }
+        let body = candidate.body.clone().freeze();
+        let value_of = |name: &str| {
+            let values = candidate
+                .headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>();
+            if values.is_empty() {
+                None
+            } else {
+                Some(values.join(", "))
+            }
+        };
+        let mut headers = Vec::new();
+        if let Some(value) = value_of("content-type") {
+            headers.push(("Content-Type".to_string(), value));
+        }
+        if let Some(value) = value_of("content-encoding") {
+            headers.push(("Content-Encoding".to_string(), value));
+        }
+        if let Some(value) = value_of("cache-control") {
+            headers.push(("Cache-Control".to_string(), value));
+        }
+        if let Some(value) = value_of("etag") {
+            headers.push(("x-amz-meta-origin-etag".to_string(), value));
+        }
+        if let Some(value) = value_of("vary") {
+            headers.push(("x-amz-meta-vary".to_string(), value));
+        }
+        headers.push(("x-amz-meta-host".to_string(), candidate.host.clone()));
+        headers.push(("x-amz-meta-uri".to_string(), candidate.uri.clone()));
+        let ttl = candidate.ttl.min(self.config.ttl);
+        let this = Arc::clone(self);
+        let url_key = cache::url_hash(&candidate.host, &candidate.uri);
+        tokio::spawn(async move {
+            let result = this.put_object(&key, body, headers, ttl).await;
+            match result {
+                Ok(()) => {
+                    this.puts.fetch_add(1, Ordering::Relaxed);
+                    this.clear_backoff(url_key);
+                }
+                Err(error) => {
+                    this.errors.fetch_add(1, Ordering::Relaxed);
+                    log::warn!("S3 PUT failed for {key}: {error}");
+                }
+            }
+            if let Ok(mut inflight) = this.inflight.lock() {
+                inflight.remove(&key);
+            }
+        });
+    }
+
+    pub fn max_object_bytes(&self) -> usize {
+        self.config.max_object_bytes
+    }
+
+    pub fn stats(&self) -> S3Stats {
+        S3Stats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            puts: self.puts.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+        }
+    }
+
+    fn object_key(&self, host: &str, uri: &str, encoding: CachedEncoding) -> String {
+        let digest = Sha256::digest(format!("{host}\0{uri}").as_bytes());
+        let hash = hex::encode(&digest[..16]);
+        let host = sanitize_key_part(host);
+        format!(
+            "{}/{}/{}/{}",
+            self.config.prefix,
+            host,
+            hash,
+            encoding.as_str()
+        )
+    }
+
+    fn in_backoff(&self, key: u64) -> bool {
+        let now = Instant::now();
+        let backoff = match self.backoff.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        backoff.get(&key).map(|until| *until > now).unwrap_or(false)
+    }
+
+    fn set_backoff(&self, key: u64, duration: Duration) {
+        let mut backoff = match self.backoff.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if backoff.len() > 8192 {
+            backoff.clear();
+        }
+        backoff.insert(key, Instant::now() + duration);
+    }
+
+    fn clear_backoff(&self, key: u64) {
+        if let Ok(mut backoff) = self.backoff.lock() {
+            backoff.remove(&key);
+        }
+    }
+
+    async fn put_object(
+        &self,
+        key: &str,
+        body: Bytes,
+        mut headers: Vec<(String, String)>,
+        ttl: Duration,
+    ) -> Result<(), String> {
+        let payload_hash = hex::encode(Sha256::digest(&body));
+        let now = unix_secs();
+        headers.push(("x-amz-meta-stored-at".to_string(), now.to_string()));
+        headers.push((
+            "x-amz-meta-expires-at".to_string(),
+            now.saturating_add(ttl.as_secs()).to_string(),
+        ));
+        let request = self.signed_request(Method::PUT, key, &payload_hash, &headers)?;
+        let response = request
+            .timeout(Duration::from_secs(10))
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        Err(format!(
+            "PUT {status}: {}",
+            text.chars().take(200).collect::<String>()
+        ))
+    }
+
+    async fn get_object(&self, key: &str) -> Result<Option<CachedResponse>, String> {
+        let request = self.signed_request(Method::GET, key, EMPTY_SHA256, &[])?;
+        let response = request
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND
+            || response.status() == reqwest::StatusCode::FORBIDDEN
+        {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(format!("GET {}", response.status()));
+        }
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.to_string())
+        };
+        let content_type = header("content-type");
+        let content_encoding = header("content-encoding");
+        let cache_control = header("cache-control");
+        let vary = header("x-amz-meta-vary");
+        let etag = header("x-amz-meta-origin-etag").or_else(|| header("etag"));
+        let stored_at = header("x-amz-meta-stored-at")
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|stored| {
+                let age = unix_secs().saturating_sub(stored);
+                Instant::now()
+                    .checked_sub(Duration::from_secs(age))
+                    .unwrap_or_else(Instant::now)
+            })
+            .unwrap_or_else(Instant::now);
+        let expires_at = header("x-amz-meta-expires-at")
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|expires| {
+                let remaining = expires.saturating_sub(unix_secs());
+                Instant::now() + Duration::from_secs(remaining)
+            })
+            .unwrap_or_else(Instant::now);
+        // Expired objects are common after a TTL rollover. Do not pull the
+        // body down just to throw it away.
+        if expires_at <= Instant::now() {
+            return Ok(None);
+        }
+        let body = response.bytes().await.map_err(|error| error.to_string())?;
+        let mut headers = Vec::new();
+        if let Some(value) = content_type {
+            headers.push(("Content-Type".to_string(), value));
+        }
+        if let Some(value) = content_encoding {
+            headers.push(("Content-Encoding".to_string(), value));
+        }
+        if let Some(value) = cache_control {
+            headers.push(("Cache-Control".to_string(), value));
+        }
+        if let Some(value) = etag {
+            headers.push(("ETag".to_string(), value));
+        }
+        if let Some(value) = vary {
+            headers.push(("Vary".to_string(), value));
+        }
+        Ok(Some(CachedResponse::new(
+            200, headers, body, stored_at, expires_at,
+        )))
+    }
+
+    fn signed_request(
+        &self,
+        method: Method,
+        key: &str,
+        payload_hash: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<reqwest::RequestBuilder, String> {
+        let (url, host, path) = self.target(key)?;
+        let (date, amz_date) = utc_now();
+        let mut signed: Vec<(String, String)> = vec![
+            ("host".to_string(), host),
+            ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
+            ("x-amz-date".to_string(), amz_date.clone()),
+        ];
+        if let Some(token) = &self.config.session_token {
+            signed.push(("x-amz-security-token".to_string(), token.clone()));
+        }
+        for (name, value) in extra_headers {
+            if name.to_ascii_lowercase().starts_with("x-amz-") {
+                signed.push((name.to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
+        signed.sort_by(|left, right| left.0.cmp(&right.0));
+        let canonical_headers = signed
+            .iter()
+            .map(|(name, value)| format!("{name}:{value}\n"))
+            .collect::<String>();
+        let signed_headers = signed
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(";");
+        let canonical_request =
+            format!("{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{date}/{}/s3/aws4_request\n{}",
+            self.config.region,
+            hex::encode(Sha256::digest(canonical_request.as_bytes()))
+        );
+        let signing_key = signing_key(&self.config.secret_key, &date, &self.config.region, "s3");
+        let signature = hex::encode(hmac(&signing_key, string_to_sign.as_bytes()));
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{}/{}/s3/aws4_request, SignedHeaders={signed_headers}, Signature={signature}",
+            self.config.access_key, date, self.config.region
+        );
+        let mut request = self
+            .http
+            .request(method, &url)
+            .header("x-amz-content-sha256", payload_hash)
+            .header("x-amz-date", amz_date)
+            .header("authorization", authorization);
+        if let Some(token) = &self.config.session_token {
+            request = request.header("x-amz-security-token", token);
+        }
+        for (name, value) in extra_headers {
+            if name.eq_ignore_ascii_case("host")
+                || name.eq_ignore_ascii_case("x-amz-content-sha256")
+                || name.eq_ignore_ascii_case("x-amz-date")
+                || name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("x-amz-security-token")
+            {
+                continue;
+            }
+            request = request.header(name.as_str(), value.as_str());
+        }
+        Ok(request)
+    }
+
+    fn target(&self, key: &str) -> Result<(String, String, String), String> {
+        if let Some(endpoint) = &self.config.endpoint {
+            let url = reqwest::Url::parse(endpoint).map_err(|error| error.to_string())?;
+            let scheme = url.scheme();
+            let host = url
+                .host_str()
+                .ok_or_else(|| "invalid S3 endpoint host".to_string())?
+                .to_string();
+            let port = url
+                .port()
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default();
+            let host = format!("{host}{port}");
+            if self.config.path_style {
+                Ok((
+                    format!("{scheme}://{host}/{}/{}", self.config.bucket, key),
+                    host,
+                    format!("/{}/{}", self.config.bucket, key),
+                ))
+            } else {
+                let host = format!("{}.{}", self.config.bucket, host);
+                Ok((format!("{scheme}://{host}/{key}"), host, format!("/{key}")))
+            }
+        } else if self.config.path_style {
+            let host = format!("s3.{}.amazonaws.com", self.config.region);
+            Ok((
+                format!("https://{host}/{}/{}", self.config.bucket, key),
+                host,
+                format!("/{}/{}", self.config.bucket, key),
+            ))
+        } else {
+            let host = format!(
+                "{}.s3.{}.amazonaws.com",
+                self.config.bucket, self.config.region
+            );
+            Ok((format!("https://{host}/{key}"), host, format!("/{key}")))
+        }
+    }
+}
+
+fn predicted_encoding(cfg: &UpstreamConfig, accept: &str) -> CachedEncoding {
+    let negotiated = if cfg.wireguard {
+        compress::negotiate(accept, &["zstd".to_string()], false)
+            .or_else(|| compress::negotiate(accept, &["gzip".to_string(), "br".to_string()], false))
+    } else {
+        compress::negotiate(accept, &cfg.compression, cfg.gzip)
+    };
+    match negotiated {
+        Some(Encoding::Zstd) => CachedEncoding::Zstd,
+        Some(Encoding::Gzip) => CachedEncoding::Gzip,
+        Some(Encoding::Deflate) => CachedEncoding::Deflate,
+        Some(Encoding::Brotli) => CachedEncoding::Brotli,
+        None => CachedEncoding::Identity,
+    }
+}
+
+fn env_string(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn parse_list(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(',')
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+fn sanitize_prefix(prefix: &str) -> String {
+    let prefix = prefix.trim().trim_matches('/');
+    let prefix = prefix
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '/') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    if prefix.is_empty() {
+        "pingora-cache".to_string()
+    } else {
+        prefix
+    }
+}
+
+fn sanitize_key_part(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn host_matches(pattern: &str, host: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        return host.len() > suffix.len() && host.ends_with(suffix);
+    }
+    pattern.eq_ignore_ascii_case(host)
+}
+
+fn path_ends_with_ignore_case(path: &str, suffix: &str) -> bool {
+    path.len() >= suffix.len() && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8> {
+    let date_key = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    let region_key = hmac(&date_key, region.as_bytes());
+    let service_key = hmac(&region_key, service.as_bytes());
+    hmac(&service_key, b"aws4_request")
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn utc_now() -> (String, String) {
+    let secs = unix_secs();
+    let days = (secs / 86_400) as i64;
+    let remainder = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let date = format!("{year:04}{month:02}{day:02}");
+    let time = format!(
+        "{:02}{:02}{:02}",
+        remainder / 3600,
+        (remainder % 3600) / 60,
+        remainder % 60
+    );
+    (date.clone(), format!("{date}T{time}Z"))
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = year + if month <= 2 { 1 } else { 0 };
+    (year, month as u32, day as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_patterns_match() {
+        assert!(host_matches("pdf.herlangga.web.id", "pdf.herlangga.web.id"));
+        assert!(host_matches("*.herlangga.web.id", "pdf.herlangga.web.id"));
+        assert!(!host_matches("*.herlangga.web.id", "herlangga.web.id"));
+        assert!(!host_matches(
+            "pdf.herlangga.web.id",
+            "n8n.herlangga.web.id"
+        ));
+        assert!(host_matches("*", "anything"));
+    }
+
+    #[test]
+    fn civil_dates_are_correct() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_000), (2024, 10, 4));
+    }
+
+    #[test]
+    fn extension_filter_is_case_insensitive() {
+        let config = S3Config {
+            bucket: "bucket".into(),
+            region: "ap-southeast-1".into(),
+            prefix: "cache".into(),
+            endpoint: None,
+            path_style: false,
+            access_key: "key".into(),
+            secret_key: "secret".into(),
+            session_token: None,
+            ttl: Duration::from_secs(60),
+            max_object_bytes: 1024,
+            hosts: vec!["*.example.test".into()],
+            path_prefixes: vec!["/assets".into()],
+            extensions: vec![".js".into(), ".css".into()],
+        };
+        let cache = S3Cache::new(config).unwrap();
+        assert!(cache.matches("cdn.example.test", "/assets/app.JS"));
+        assert!(cache.matches("cdn.example.test", "/assets/site.css"));
+        assert!(!cache.matches("cdn.example.test", "/api/data.json"));
+        assert!(!cache.matches("other.test", "/assets/app.js"));
+    }
+
+    #[test]
+    fn predicts_only_encodings_the_proxy_will_emit() {
+        let mut cfg = UpstreamConfig::plain("10.0.0.1:80");
+        cfg.compression.clear();
+        cfg.gzip = false;
+        assert_eq!(
+            predicted_encoding(&cfg, "zstd, gzip"),
+            CachedEncoding::Identity
+        );
+        cfg.compression = vec!["zstd".into()];
+        assert_eq!(predicted_encoding(&cfg, "zstd, gzip"), CachedEncoding::Zstd);
+        cfg.wireguard = true;
+        assert_eq!(predicted_encoding(&cfg, "gzip"), CachedEncoding::Gzip);
+        assert_eq!(predicted_encoding(&cfg, ""), CachedEncoding::Identity);
+    }
+
+    #[test]
+    fn sigv4_matches_aws_test_vector() {
+        let canonical_request = "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let canonical_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+        assert_eq!(
+            canonical_hash,
+            "bb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63"
+        );
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\n{canonical_hash}"
+        );
+        assert_eq!(
+            string_to_sign,
+            "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\nbb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63"
+        );
+        let key = signing_key(
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            "20150830",
+            "us-east-1",
+            "service",
+        );
+        let signature = hex::encode(hmac(&key, string_to_sign.as_bytes()));
+        assert_eq!(
+            signature,
+            "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_roundtrip_against_endpoint() {
+        let Ok(endpoint) = std::env::var("S3_TEST_ENDPOINT") else {
+            return;
+        };
+        let bucket = std::env::var("S3_TEST_BUCKET").unwrap_or_else(|_| "pingora-cache".into());
+        let config = S3Config {
+            bucket,
+            region: "us-east-1".into(),
+            prefix: "test".into(),
+            endpoint: Some(endpoint),
+            path_style: true,
+            access_key: std::env::var("S3_TEST_ACCESS_KEY").unwrap_or_else(|_| "minioadmin".into()),
+            secret_key: std::env::var("S3_TEST_SECRET_KEY").unwrap_or_else(|_| "minioadmin".into()),
+            session_token: None,
+            ttl: Duration::from_secs(60),
+            max_object_bytes: 1024 * 1024,
+            hosts: vec!["*".into()],
+            path_prefixes: vec![],
+            extensions: vec![],
+        };
+        let cache = S3Cache::new(config).unwrap();
+        let key = "test/roundtrip.bin";
+        let body = Bytes::from_static(b"hello-s3-cache");
+        cache
+            .put_object(
+                key,
+                body.clone(),
+                vec![
+                    ("Content-Type".into(), "text/plain".into()),
+                    ("Content-Encoding".into(), "zstd".into()),
+                ],
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("PUT");
+        let object = cache
+            .get_object(key)
+            .await
+            .expect("GET")
+            .expect("object exists");
+        assert!(object.expires_at() > Instant::now());
+        assert_eq!(object.body, body);
+        assert_eq!(object.header("Content-Encoding"), Some("zstd"));
+    }
+}
