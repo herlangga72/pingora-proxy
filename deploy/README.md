@@ -49,9 +49,17 @@ systemctl daemon-reload
 systemctl enable --now wan-qos.service wan-qos-ensure.timer
 ```
 
-Reboot is handled by `wan-qos.service` (enabled in `multi-user.target.wants`).
-If `wg0` is recreated at runtime, `wan-qos ensure` (systemd timer, or the
-`wan-qos-guard` container) re-applies everything within a minute.
+Reboot is handled by `wan-qos.service`. `wan-qos-ensure.timer` runs
+`wan-qos ensure` every 2 minutes, so if `wg0` is recreated by the panel the
+shaping comes back on its own. Both are enabled and active:
+
+```
+systemctl status wan-qos.service wan-qos-ensure.timer
+systemctl list-timers wan-qos-ensure.timer
+```
+
+All runs take a `flock` on `/run/wan-qos.lock`, so a manual `wan-qos apply`
+cannot interleave with a timer run.
 
 ## Operate
 
@@ -79,7 +87,7 @@ Tunables via environment (put them in `wan-qos.service` if you change them):
 * Box upload capped at 26.4 Mbit measured; box download unaffected (90 Mbit,
   matching the unshaped baseline).
 * Deleting the wg0 qdisc by hand -> `wan-qos ensure` restored 5 classes.
-* `systemd-analyze verify` clean on all three units.
+* `systemd-analyze verify` clean; `wan-qos.service` and `wan-qos-ensure.timer` both active, timer firing every 2 min.
 
 ## Not verified / limits
 
