@@ -1,20 +1,66 @@
 <!doctype html>
-<html lang="en">
+<html lang="id">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>404 - Not found</title>
-    <link rel="stylesheet" href="/styles.css" />
+    <title>404 - SatuData UMS</title>
+    <meta name="theme-color" content="#2f318b" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css?v=2" />
   </head>
   <body>
-    <main>
-      <header>
-        <h1>404</h1>
-        <p class="tagline">That page does not exist.</p>
+    <div class="page">
+      <header class="app-bar">
+        <a class="brand" href="/" aria-label="SatuData UMS">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 40 40" role="img">
+              <rect width="40" height="40" rx="12" fill="#2f318b" />
+              <rect x="10" y="21" width="4.5" height="9" rx="1.5" fill="#ffffff" />
+              <rect x="17.75" y="16" width="4.5" height="14" rx="1.5" fill="#ffffff" />
+              <rect x="25.5" y="11" width="4.5" height="19" rx="1.5" fill="#ffffff" />
+              <circle cx="27.75" cy="8.5" r="3.5" fill="#ffb800" />
+            </svg>
+          </span>
+          <span class="brand-word">
+            <span class="brand-name">SatuData</span>
+            <span class="brand-tag">UMS</span>
+          </span>
+        </a>
       </header>
-      <section class="card">
-        <p><a href="/">Go back home</a></p>
-      </section>
-    </main>
+
+      <main class="hero">
+        <div class="hero-backdrop" aria-hidden="true">
+          <span class="orb orb-indigo"></span>
+          <span class="orb orb-teal"></span>
+          <span class="orb orb-amber"></span>
+          <span class="grid"></span>
+        </div>
+
+        <section class="lock-card">
+          <div class="lock-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="9" stroke="#2f318b" stroke-width="2" />
+              <path d="M8.5 12h7" stroke="#2f318b" stroke-width="2" stroke-linecap="round" />
+              <path d="M12 8.5v7" stroke="#ffb800" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </div>
+          <h1 class="message">404 · Page not found</h1>
+          <p class="meta" style="margin-top: 1rem">
+            <a href="/" style="color: var(--primary); font-weight: 600">Back to SatuData UMS</a>
+          </p>
+        </section>
+      </main>
+
+      <footer class="foot">
+        <span>Data-driven university</span>
+        <a href="https://ums.ac.id">ums.ac.id</a>
+      </footer>
+    </div>
   </body>
 </html>

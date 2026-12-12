@@ -1,35 +1,103 @@
 <!doctype html>
-<html lang="en">
+<html lang="id">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Static Site</title>
-    <meta name="description" content="A basic static web app hosted on Firebase Hosting." />
+    <title>SatuData UMS</title>
+    <meta name="theme-color" content="#2f318b" />
+    <meta
+      name="description"
+      content="SatuData UMS. Platform masih terkunci sampai Senin 00:00 UTC."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/styles.css?v=2" />
   </head>
   <body>
-    <main>
-      <header>
-        <h1>Static Site</h1>
-        <p class="tagline">Served from Firebase Hosting.</p>
+    <div class="page">
+      <header class="app-bar">
+        <a class="brand" href="https://satudata.ums.ac.id" aria-label="SatuData UMS">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 40 40" role="img">
+              <rect width="40" height="40" rx="12" fill="#2f318b" />
+              <rect x="10" y="21" width="4.5" height="9" rx="1.5" fill="#ffffff" />
+              <rect x="17.75" y="16" width="4.5" height="14" rx="1.5" fill="#ffffff" />
+              <rect x="25.5" y="11" width="4.5" height="19" rx="1.5" fill="#ffffff" />
+              <circle cx="27.75" cy="8.5" r="3.5" fill="#ffb800" />
+            </svg>
+          </span>
+          <span class="brand-word">
+            <span class="brand-name">SatuData</span>
+            <span class="brand-tag">UMS</span>
+          </span>
+        </a>
+
+        <span class="status-pill">
+          <span class="status-dot" aria-hidden="true"></span>
+          Locked
+        </span>
       </header>
 
-      <section class="card">
-        <h2>It works</h2>
-        <p>
-          This folder is a plain static web app. Edit
-          <code>public/index.html</code>, then deploy with
-          <code>./deploy.sh</code>.
-        </p>
-        <button id="ping" type="button">Ping</button>
-        <p id="out" aria-live="polite"></p>
-      </section>
+      <main class="hero">
+        <div class="hero-backdrop" aria-hidden="true">
+          <span class="orb orb-indigo"></span>
+          <span class="orb orb-teal"></span>
+          <span class="orb orb-amber"></span>
+          <span class="grid"></span>
+        </div>
 
-      <footer>
-        <span id="clock"></span>
+        <section class="lock-card" aria-labelledby="message">
+          <div class="lock-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <rect x="4.5" y="10.5" width="15" height="10" rx="2.5" fill="#2f318b" />
+              <path
+                d="M8 10.5V8a4 4 0 0 1 8 0v2.5"
+                stroke="#2f318b"
+                stroke-width="2"
+                stroke-linecap="round"
+              />
+              <circle cx="12" cy="15.5" r="1.6" fill="#ffb800" />
+            </svg>
+          </div>
+
+          <h1 id="message" class="message">
+            This Program still locked. please open the url on monday at 00:00 UTC
+          </h1>
+
+          <div class="countdown-block">
+            <p class="countdown-label">Opens in</p>
+            <div class="countdown" id="countdown" aria-live="polite">
+              <span class="unit"><b id="days">--</b><small>days</small></span>
+              <span class="sep">:</span>
+              <span class="unit"><b id="hours">--</b><small>hours</small></span>
+              <span class="sep">:</span>
+              <span class="unit"><b id="minutes">--</b><small>min</small></span>
+              <span class="sep">:</span>
+              <span class="unit"><b id="seconds">--</b><small>sec</small></span>
+            </div>
+          </div>
+
+          <div class="card-rule" aria-hidden="true"></div>
+
+          <p class="meta">
+            <span class="meta-strong">SatuData UMS</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            Universitas Muhammadiyah Surakarta
+          </p>
+        </section>
+      </main>
+
+      <footer class="foot">
+        <span>Data-driven university</span>
+        <a href="https://ums.ac.id">ums.ac.id</a>
       </footer>
-    </main>
-    <script src="/app.js" defer></script>
+    </div>
+
+    <script src="/app.js?v=2" defer></script>
   </body>
 </html>
