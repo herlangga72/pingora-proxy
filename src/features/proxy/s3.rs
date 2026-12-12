@@ -138,6 +138,9 @@ impl S3CacheConfig {
             if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
                 return Err("endpoint must be a valid http(s) URL".to_string());
             }
+            if url.path() != "/" && !url.path().is_empty() {
+                return Err("endpoint must not include a path".to_string());
+            }
         }
         if !(1..=7 * 86_400).contains(&self.ttl_secs) {
             return Err("ttl_secs must be between 1 and 604800".to_string());
@@ -942,6 +945,9 @@ mod tests {
         assert!(config.validate().is_err());
         config.hosts = vec!["*.example.test".into()];
         assert!(config.validate().is_ok());
+        config.endpoint = "https://s3.example.test/prefix".into();
+        assert!(config.validate().is_err());
+        config.endpoint.clear();
         config.ttl_secs = 0;
         assert!(config.validate().is_err());
     }
