@@ -1,0 +1,15 @@
+{
+  "name": "static-site",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Basic static web app hosted on Firebase Hosting",
+  "scripts": {
+    "login": "firebase login",
+    "serve": "firebase emulators:start --only hosting",
+    "deploy": "firebase deploy --only hosting",
+    "deploy:api": "node deploy-api.mjs"
+  },
+  "devDependencies": {
+    "firebase-tools": "^14.0.0"
+  }
+}

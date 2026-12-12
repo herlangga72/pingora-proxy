@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Static Site</title>
+    <meta name="description" content="A basic static web app hosted on Firebase Hosting." />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Static Site</h1>
+        <p class="tagline">Served from Firebase Hosting.</p>
+      </header>
+
+      <section class="card">
+        <h2>It works</h2>
+        <p>
+          This folder is a plain static web app. Edit
+          <code>public/index.html</code>, then deploy with
+          <code>./deploy.sh</code>.
+        </p>
+        <button id="ping" type="button">Ping</button>
+        <p id="out" aria-live="polite"></p>
+      </section>
+
+      <footer>
+        <span id="clock"></span>
+      </footer>
+    </main>
+    <script src="/app.js" defer></script>
+  </body>
+</html>
