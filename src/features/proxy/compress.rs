@@ -2,6 +2,7 @@ use brotli::CompressorWriter;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use flate2::Compression as FlateLevel;
 use std::io::Write;
+use std::sync::OnceLock;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +143,31 @@ fn zstd_large_level() -> i32 {
         .unwrap_or_else(zstd_level)
 }
 
+/// Back-reference windows dominate per-stream memory. A 2 MiB zstd window and
+/// 4 MiB brotli window cost more than they return for a memory-constrained
+/// edge proxy, so default to 512 KiB and allow an env override.
+fn brotli_lgwin() -> u32 {
+    static VALUE: OnceLock<u32> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("BROTLI_LGWIN")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .map(|value| value.clamp(10, 24))
+            .unwrap_or(19)
+    })
+}
+
+fn zstd_window_log() -> u32 {
+    static VALUE: OnceLock<u32> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("ZSTD_WINDOW_LOG")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .map(|value| value.clamp(10, 23))
+            .unwrap_or(19)
+    })
+}
+
 /// Use a stronger level only when the body is large enough to amortize it.
 /// Bodies under 3 MB keep the fast level. Larger bodies use the bulk level.
 pub fn zstd_level_for(len: Option<u64>) -> i32 {
@@ -181,12 +207,14 @@ impl Encoder {
                 Vec::with_capacity(OUT_RESERVE),
                 32 * 1024,
                 5,
-                22,
+                brotli_lgwin(),
             ))),
-            Encoding::Zstd => Inner::Zstd(ZstdEncoder::new(
-                Vec::with_capacity(OUT_RESERVE),
-                zstd_level,
-            )?),
+            Encoding::Zstd => {
+                let mut encoder = ZstdEncoder::new(Vec::with_capacity(OUT_RESERVE), zstd_level)?;
+                // Best-effort: older backends may reject a small window.
+                let _ = encoder.window_log(zstd_window_log());
+                Inner::Zstd(encoder)
+            }
         };
         Ok(Self { inner: Some(inner) })
     }

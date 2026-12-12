@@ -48,8 +48,8 @@ impl ConnectionLogger {
         let queue = std::env::var("CONNECTION_LOG_QUEUE")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(8192)
-            .max(128);
+            .unwrap_or(1024)
+            .clamp(64, 65_536);
 
         let tx = if disabled {
             None

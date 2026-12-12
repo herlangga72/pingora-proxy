@@ -205,16 +205,27 @@ fn ensure_vary_accept_encoding(response: &mut ResponseHeader) -> Result<()> {
     Ok(())
 }
 
+fn cap_trace_value(value: &str) -> String {
+    const MAX: usize = 512;
+    if value.len() <= MAX {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(MAX + 4);
+    out.extend(value.chars().take(MAX));
+    out.push('…');
+    out
+}
+
 fn redacted_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
-        .take(128)
+        .take(64)
         .map(|(name, value)| {
-            let name = name.as_str().to_ascii_lowercase();
+            let name = name.as_str().to_string();
             let value = if header_is_sensitive(&name) {
                 "<redacted>".to_string()
             } else {
-                value.to_str().unwrap_or("<binary>").to_string()
+                cap_trace_value(value.to_str().unwrap_or("<binary>"))
             };
             (name, value)
         })
@@ -498,6 +509,7 @@ pub struct BastionProxy {
     conn_log: ConnectionLogger,
     cache: ResponseCache,
     s3: ArcSwapOption<S3Cache>,
+    auto_probes: Arc<std::sync::Mutex<FxHashSet<String>>>,
     strip_headers: FxHashSet<String>,
     log_bodies: bool,
 }
@@ -549,6 +561,7 @@ impl BastionProxy {
             conn_log: ConnectionLogger::from_env(),
             cache: ResponseCache::from_env(),
             s3: ArcSwapOption::new(s3_cache),
+            auto_probes: Arc::new(std::sync::Mutex::new(FxHashSet::default())),
             strip_headers,
             log_bodies: std::env::var("CONNECTION_LOG_BODIES")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
@@ -1157,28 +1170,39 @@ impl ProxyHttp for BastionProxy {
         } else if cfg.protocol == "h1" {
             peer.options.set_http_version(1, 1);
         } else if cfg.protocol == "auto" {
-            // Lock protocol on first connection: probe h2 (if TLS) else lock h1
-            let routes = Arc::clone(&self.routes);
-            let routes_path = self.routes_path.clone();
-            let db = self.db.clone();
             let host_key = host_no_port.to_string();
-            let is_tls = cfg.tls;
-            let addr = cfg.addr.clone();
-            tokio::spawn(async move {
-                let chosen = if is_tls && tokio::net::TcpStream::connect(&addr).await.is_ok() {
-                    "h2"
-                } else {
-                    "h1"
-                };
-                let mut next = (**routes.load()).clone();
-                if let Some(entry) = next.get_mut(&host_key) {
-                    if entry.protocol == "auto" {
-                        entry.protocol = chosen.to_string();
-                        crate::core::store::persist_routes(db.as_deref(), &routes_path, &next);
-                        routes.store(Arc::new(next));
+            // One probe per host is enough. Without this guard, every request
+            // clones the whole route table and opens another probe socket.
+            let should_probe = match self.auto_probes.lock() {
+                Ok(mut guard) => guard.insert(host_key.clone()),
+                Err(poisoned) => poisoned.into_inner().insert(host_key.clone()),
+            };
+            if should_probe {
+                let routes = Arc::clone(&self.routes);
+                let routes_path = self.routes_path.clone();
+                let db = self.db.clone();
+                let probes = Arc::clone(&self.auto_probes);
+                let is_tls = cfg.tls;
+                let addr = cfg.addr.clone();
+                tokio::spawn(async move {
+                    let chosen = if is_tls && tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                        "h2"
+                    } else {
+                        "h1"
+                    };
+                    let mut next = (**routes.load()).clone();
+                    if let Some(entry) = next.get_mut(&host_key) {
+                        if entry.protocol == "auto" {
+                            entry.protocol = chosen.to_string();
+                            crate::core::store::persist_routes(db.as_deref(), &routes_path, &next);
+                            routes.store(Arc::new(next));
+                        }
                     }
-                }
-            });
+                    if let Ok(mut guard) = probes.lock() {
+                        guard.remove(&host_key);
+                    }
+                });
+            }
         }
         peer.options.connection_timeout = Some(Duration::from_millis(cfg.connect_timeout_ms));
         peer.options.read_timeout = Some(Duration::from_millis(cfg.read_timeout_ms));
@@ -1375,8 +1399,8 @@ impl ProxyHttp for BastionProxy {
                         .headers
                         .get(&name)
                         .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
+                        .map(cap_trace_value)
+                        .unwrap_or_default();
                     trace.stripped_headers.push((lower.to_string(), value));
                 }
                 upstream_response.remove_header(lower);
@@ -1393,7 +1417,7 @@ impl ProxyHttp for BastionProxy {
                     if header_is_sensitive(lower) {
                         "<redacted>".to_string()
                     } else {
-                        value.to_string()
+                        cap_trace_value(value)
                     },
                 ));
             }
@@ -1480,7 +1504,12 @@ impl ProxyHttp for BastionProxy {
                 ok: e.is_none() && status > 0 && status < 500,
             };
             if let Ok(mut guard) = self.statuses.lock() {
-                guard.insert(host_no_port.to_string(), entry);
+                match guard.get_mut(host_no_port.as_ref()) {
+                    Some(existing) => *existing = entry,
+                    None => {
+                        guard.insert(host_no_port.to_string(), entry);
+                    }
+                }
             }
         }
         if let Some(trace) = ctx.trace.take() {
