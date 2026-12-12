@@ -49,6 +49,8 @@ pub struct S3CacheConfig {
     #[serde(default)]
     pub endpoint: String,
     #[serde(default)]
+    pub cdn_base_url: String,
+    #[serde(default)]
     pub path_style: bool,
     #[serde(default)]
     pub access_key: String,
@@ -76,6 +78,7 @@ impl Default for S3CacheConfig {
             region: default_region(),
             prefix: default_prefix(),
             endpoint: String::new(),
+            cdn_base_url: String::new(),
             path_style: false,
             access_key: String::new(),
             secret_key: String::new(),
@@ -140,6 +143,17 @@ impl S3CacheConfig {
             }
             if url.path() != "/" && !url.path().is_empty() {
                 return Err("endpoint must not include a path".to_string());
+            }
+        }
+        if !self.cdn_base_url.trim().is_empty() {
+            let cdn = self.cdn_base_url.trim();
+            let url = reqwest::Url::parse(cdn)
+                .map_err(|_| "cdn_base_url must be a valid http(s) URL".to_string())?;
+            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                return Err("cdn_base_url must be a valid http(s) URL".to_string());
+            }
+            if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+                return Err("cdn_base_url must be an origin with no path".to_string());
             }
         }
         if !(1..=7 * 86_400).contains(&self.ttl_secs) {
@@ -225,6 +239,7 @@ struct S3Config {
     access_key: String,
     secret_key: String,
     session_token: Option<String>,
+    cdn_base_url: Option<String>,
     ttl: Duration,
     max_object_bytes: usize,
     hosts: Vec<String>,
@@ -284,6 +299,8 @@ impl S3Cache {
             .filter(|value| value.len() > 1)
             .collect::<Vec<_>>();
         let endpoint = Some(config.endpoint.trim().to_string()).filter(|value| !value.is_empty());
+        let cdn_base_url = Some(config.cdn_base_url.trim().trim_end_matches('/').to_string())
+            .filter(|value| !value.is_empty());
         let path_style = config.path_style
             || endpoint
                 .as_ref()
@@ -294,6 +311,7 @@ impl S3Cache {
             region: config.region.trim().to_string(),
             prefix: sanitize_prefix(&config.prefix),
             endpoint,
+            cdn_base_url,
             path_style,
             access_key: config.access_key.trim().to_string(),
             secret_key: config.secret_key.trim().to_string(),
@@ -306,7 +324,7 @@ impl S3Cache {
             extensions,
         };
         log::info!(
-            "S3 cache enabled: bucket={} region={} hosts={} paths={} extensions={}",
+            "S3 cache enabled: bucket={} region={} hosts={} paths={} extensions={} cdn={}",
             internal.bucket,
             internal.region,
             internal.hosts.join(","),
@@ -319,7 +337,8 @@ impl S3Cache {
                 "*".to_string()
             } else {
                 internal.extensions.join(",")
-            }
+            },
+            internal.cdn_base_url.as_deref().unwrap_or("-")
         );
         Self::new(internal).map(Arc::new).map(Some)
     }
@@ -388,7 +407,11 @@ impl S3Cache {
         }
         let preferred = predicted_encoding(cfg, accept);
         let key = self.object_key(host, uri, preferred);
-        match self.get_object(&key).await {
+        let result = match &self.config.cdn_base_url {
+            Some(base) => self.get_cloudfront(base, &key, preferred).await,
+            None => self.get_object(&key).await,
+        };
+        match result {
             Ok(Some(object)) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(object);
@@ -396,7 +419,7 @@ impl S3Cache {
             Ok(None) => {}
             Err(error) => {
                 self.errors.fetch_add(1, Ordering::Relaxed);
-                log::warn!("S3 GET failed for {key}: {error}");
+                log::warn!("S3 L2 GET failed for {key}: {error}");
                 self.set_backoff(url_key, Duration::from_secs(30));
                 return None;
             }
@@ -561,6 +584,92 @@ impl S3Cache {
             "PUT {status}: {}",
             text.chars().take(200).collect::<String>()
         ))
+    }
+
+    async fn get_cloudfront(
+        &self,
+        base: &str,
+        key: &str,
+        encoding: CachedEncoding,
+    ) -> Result<Option<CachedResponse>, String> {
+        let url = format!("{base}/{key}");
+        let response = self
+            .http
+            .get(&url)
+            .header("accept-encoding", encoding.as_str())
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND
+            || response.status() == reqwest::StatusCode::FORBIDDEN
+        {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(format!("CDN GET {}", response.status()));
+        }
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.to_string())
+        };
+        let content_encoding = header("content-encoding")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match encoding {
+            CachedEncoding::Identity => {
+                if !content_encoding.is_empty() {
+                    return Ok(None);
+                }
+            }
+            other if content_encoding == other.as_str() => {}
+            _ => return Ok(None),
+        }
+        let age = header("age")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let remaining = header("x-amz-meta-expires-at")
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|expires| expires.saturating_sub(unix_secs()))
+            .or_else(|| {
+                header("cache-control")
+                    .as_deref()
+                    .and_then(cache_control_max_age)
+                    .map(|ttl| ttl.saturating_sub(age))
+            })
+            .unwrap_or(300);
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let mut headers = Vec::new();
+        for name in ["content-type", "content-encoding", "cache-control", "etag"] {
+            if let Some(value) = header(name) {
+                let name = match name {
+                    "content-type" => "Content-Type",
+                    "content-encoding" => "Content-Encoding",
+                    "cache-control" => "Cache-Control",
+                    _ => "ETag",
+                };
+                headers.push((name.to_string(), value));
+            }
+        }
+        headers.push(("Vary".to_string(), "Accept-Encoding".to_string()));
+        let body = response.bytes().await.map_err(|error| error.to_string())?;
+        let now = Instant::now();
+        let stored_at = now
+            .checked_sub(Duration::from_secs(age))
+            .unwrap_or_else(Instant::now);
+        Ok(Some(CachedResponse::new(
+            200,
+            headers,
+            body,
+            stored_at,
+            now + Duration::from_secs(remaining),
+        )))
     }
 
     async fn get_object(&self, key: &str) -> Result<Option<CachedResponse>, String> {
@@ -811,6 +920,17 @@ fn path_ends_with_ignore_case(path: &str, suffix: &str) -> bool {
     path.len() >= suffix.len() && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
+fn cache_control_max_age(value: &str) -> Option<u64> {
+    for part in value.split(',') {
+        let part = part.trim();
+        let Some(rest) = part.strip_prefix("max-age=") else {
+            continue;
+        };
+        return rest.trim().trim_matches('"').parse::<u64>().ok();
+    }
+    None
+}
+
 fn auth_failure(body: &str) -> bool {
     let body = body.to_ascii_lowercase();
     body.contains("invalidaccesskeyid")
@@ -888,6 +1008,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_cache_control_max_age() {
+        assert_eq!(cache_control_max_age("public, max-age=600"), Some(600));
+        assert_eq!(cache_control_max_age("s-maxage=60, max-age=120"), Some(120));
+        assert_eq!(cache_control_max_age("no-store"), None);
+    }
+
+    #[test]
     fn distinguishes_missing_objects_from_bad_credentials() {
         assert!(!auth_failure(
             "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
@@ -948,6 +1075,11 @@ mod tests {
         config.endpoint = "https://s3.example.test/prefix".into();
         assert!(config.validate().is_err());
         config.endpoint.clear();
+        config.cdn_base_url = "https://cdn.example.test/path".into();
+        assert!(config.validate().is_err());
+        config.cdn_base_url = "https://cdn.example.test".into();
+        assert!(config.validate().is_ok());
+        config.cdn_base_url.clear();
         config.ttl_secs = 0;
         assert!(config.validate().is_err());
     }
@@ -1009,6 +1141,7 @@ mod tests {
             region: "ap-southeast-1".into(),
             prefix: "cache".into(),
             endpoint: None,
+            cdn_base_url: None,
             path_style: false,
             access_key: "key".into(),
             secret_key: "secret".into(),
@@ -1081,6 +1214,7 @@ mod tests {
             region: "us-east-1".into(),
             prefix: "test".into(),
             endpoint: Some(endpoint),
+            cdn_base_url: None,
             path_style: true,
             access_key: std::env::var("S3_TEST_ACCESS_KEY").unwrap_or_else(|_| "minioadmin".into()),
             secret_key: std::env::var("S3_TEST_SECRET_KEY").unwrap_or_else(|_| "minioadmin".into()),

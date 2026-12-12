@@ -168,6 +168,7 @@ and backup. Environment variables are not used.
   "region": "ap-southeast-1",
   "prefix": "pingora-cache",
   "endpoint": "",
+  "cdn_base_url": "https://cdn.example.com",
   "path_style": false,
   "access_key": "<cache-writer-key>",
   "secret_key": "<cache-writer-secret>",
@@ -181,13 +182,33 @@ and backup. Environment variables are not used.
 ```
 
 Saving the section validates it and swaps the live cache without a restart.
-Keep the bucket private: the proxy signs every request, and cached objects are
+Keep the bucket private: the proxy signs every upload, and cached objects are
 only responses the origin already marked as shared-cacheable. The request path
-is memory cache, then S3, then origin. Only responses that
-already pass the cache policy are uploaded. Each content encoding is stored as
-a separate object. Uploads run asynchronously and never delay the client
+is memory cache, then the L2 object, then origin. Only responses that already
+pass the cache policy are uploaded. Each content encoding is stored as a
+separate object. Uploads run asynchronously and never delay the client
 response. A short negative cache prevents a cold asset from causing an S3
-request storm. S3 hits are promoted into the in-memory cache.
+request storm. L2 hits are promoted into the in-memory cache.
+
+Set `cdn_base_url` to a CloudFront distribution whose origin is this bucket.
+The proxy then reads L2 objects from CloudFront instead of S3, so S3 egress
+drops to zero and CloudFront's free tier applies. Keep the distribution public
+for the cache prefix, use an Origin Access Control for the private bucket, and
+disable automatic compression because the proxy stores one object per
+encoding. Set the error-caching minimum TTL to 0 so a freshly uploaded object
+is visible immediately. Leave `cdn_base_url` empty to read directly from S3.
+
+This removes S3 egress, not hub egress. Clients still connect to the proxy.
+The proxy only asks CloudFront for objects that missed the in-memory cache, so
+hot assets never leave the hub.
+
+```text
+CloudFront origin: my-proxy-cache.s3.ap-southeast-1.amazonaws.com
+Origin access:     Origin access control (OAC)
+Cache policy:      forwards Accept-Encoding, CachesOptimized
+Compression:       off
+Alternate domain:  cdn.example.com
+```
 
 Minimum IAM policy for the cache prefix:
 

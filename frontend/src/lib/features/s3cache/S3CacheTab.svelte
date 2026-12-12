@@ -10,6 +10,7 @@
   let region = $state('ap-southeast-1');
   let prefix = $state('pingora-cache');
   let endpoint = $state('');
+  let cdnBaseUrl = $state('');
   let pathStyle = $state(false);
   let accessKey = $state('');
   let secretKey = $state('');
@@ -38,6 +39,7 @@
     region = config.region ?? 'ap-southeast-1';
     prefix = config.prefix ?? 'pingora-cache';
     endpoint = config.endpoint ?? '';
+    cdnBaseUrl = config.cdn_base_url ?? '';
     pathStyle = !!config.path_style;
     accessKey = config.access_key ?? '';
     secretKey = '';
@@ -75,6 +77,7 @@
           region: region.trim(),
           prefix: prefix.trim(),
           endpoint: endpoint.trim(),
+          cdn_base_url: cdnBaseUrl.trim(),
           path_style: pathStyle,
           access_key: accessKey.trim(),
           secret_key: secretKey,
@@ -136,6 +139,10 @@
     <label class="field">
       Custom endpoint <span class="help">Optional, for MinIO or another S3-compatible service.</span>
       <input class="inp" bind:value={endpoint} placeholder="https://s3.example.com" />
+    </label>
+    <label class="field">
+      CloudFront base URL <span class="help">Optional. Reads cached objects through CloudFront instead of S3.</span>
+      <input class="inp" bind:value={cdnBaseUrl} placeholder="https://cdn.example.com" />
     </label>
   </div>
 
