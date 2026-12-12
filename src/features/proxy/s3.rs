@@ -106,10 +106,11 @@ impl S3CacheConfig {
         if !self.enabled {
             return Ok(());
         }
-        if self.bucket.trim().is_empty() {
+        let bucket = self.bucket.trim();
+        if bucket.is_empty() {
             return Err("bucket is required".to_string());
         }
-        if self.bucket.contains('/') || self.bucket.chars().any(char::is_whitespace) {
+        if bucket.contains('/') || bucket.chars().any(char::is_whitespace) {
             return Err("bucket must not contain '/' or whitespace".to_string());
         }
         if self.region.trim().is_empty() {
@@ -943,6 +944,29 @@ mod tests {
         assert!(config.validate().is_ok());
         config.ttl_secs = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn config_normalizes_scope_and_caps_limits() {
+        let config = S3CacheConfig {
+            enabled: true,
+            bucket: " bucket ".into(),
+            access_key: "key".into(),
+            secret_key: "secret".into(),
+            hosts: vec!["*.Example.Test".into()],
+            paths: vec!["assets/".into()],
+            extensions: vec!["JS".into(), ".".into()],
+            ttl_secs: 7 * 86_400,
+            max_object_bytes: 64 * 1024 * 1024,
+            ..S3CacheConfig::default()
+        };
+        let cache = S3Cache::from_config(&config)
+            .unwrap()
+            .expect("enabled config builds");
+        assert!(cache.matches("cdn.example.test", "/assets/app.js"));
+        assert!(!cache.matches("cdn.example.test", "/other/app.js"));
+        assert_eq!(cache.config.ttl, Duration::from_secs(7 * 86_400));
+        assert_eq!(cache.max_object_bytes(), 64 * 1024 * 1024);
     }
 
     #[test]
