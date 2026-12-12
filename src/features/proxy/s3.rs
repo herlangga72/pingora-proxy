@@ -510,6 +510,11 @@ impl S3Cache {
         self.config.max_object_bytes
     }
 
+    /// TTL applied when a selected origin omits `Cache-Control`.
+    pub fn default_ttl(&self) -> Duration {
+        self.config.ttl
+    }
+
     pub fn stats(&self) -> S3Stats {
         S3Stats {
             hits: self.hits.load(Ordering::Relaxed),

@@ -535,11 +535,15 @@ pub fn has_explicit_ttl(headers: &HeaderMap) -> bool {
 }
 
 /// Returns a TTL only for responses that are safe to serve to another client.
-pub fn response_policy(
+/// `default_ttl` is used when the origin omitted `Cache-Control`; it only
+/// opts in for anonymous responses with no exclusion directive, which lets an
+/// S3-selected static route be cached even when its origin sends no TTL.
+pub fn response_policy_with_default(
     request_headers: &HeaderMap,
     response_headers: &HeaderMap,
     status: u16,
     method: &str,
+    default_ttl: Option<Duration>,
 ) -> Option<Duration> {
     if method != "GET" || status != 200 {
         return None;
@@ -566,16 +570,25 @@ pub fn response_policy(
     if parsed.exclude {
         return None;
     }
-    let ttl = parsed.s_maxage.or(parsed.max_age)?;
-    if ttl == 0 {
-        return None;
-    }
     let authorized =
         request_headers.contains_key("authorization") || request_headers.contains_key("cookie");
-    if authorized && !(parsed.public || parsed.s_maxage.is_some()) {
-        return None;
+    match parsed.s_maxage.or(parsed.max_age) {
+        Some(ttl) => {
+            if ttl == 0 {
+                return None;
+            }
+            if authorized && !(parsed.public || parsed.s_maxage.is_some()) {
+                return None;
+            }
+            Some(Duration::from_secs(ttl))
+        }
+        None => {
+            if authorized {
+                return None;
+            }
+            default_ttl.filter(|ttl| !ttl.is_zero())
+        }
     }
-    Some(Duration::from_secs(ttl))
 }
 
 /// Weak and strong validators compare by opaque tag, so `W/"x"` matches
@@ -644,6 +657,15 @@ fn skip_header(name: &HeaderName) -> bool {
 mod tests {
     use super::*;
 
+    fn response_policy(
+        request: &HeaderMap,
+        response: &HeaderMap,
+        status: u16,
+        method: &str,
+    ) -> Option<Duration> {
+        response_policy_with_default(request, response, status, method, None)
+    }
+
     fn test_cache() -> ResponseCache {
         let mut cache = ResponseCache::from_env();
         cache.enabled = true;
@@ -694,6 +716,36 @@ mod tests {
         assert_eq!(
             response_policy(&req, &resp, 200, "GET"),
             Some(Duration::from_secs(600))
+        );
+    }
+
+    #[test]
+    fn default_ttl_is_only_used_for_anonymous_unmarked_responses() {
+        let fallback = Some(Duration::from_secs(600));
+        let bare = headers(&[("content-type", "text/html")]);
+        let req = headers(&[]);
+        assert_eq!(response_policy(&req, &bare, 200, "GET"), None);
+        assert_eq!(
+            response_policy_with_default(&req, &bare, 200, "GET", fallback),
+            fallback
+        );
+        for directive in ["private", "no-store", "no-cache"] {
+            let marked = headers(&[("cache-control", directive)]);
+            assert_eq!(
+                response_policy_with_default(&req, &marked, 200, "GET", fallback),
+                None,
+                "{directive} must win over the fallback"
+            );
+        }
+        let authed = headers(&[("authorization", "Bearer x")]);
+        assert_eq!(
+            response_policy_with_default(&authed, &bare, 200, "GET", fallback),
+            None
+        );
+        let explicit = headers(&[("cache-control", "public, max-age=60")]);
+        assert_eq!(
+            response_policy_with_default(&req, &explicit, 200, "GET", fallback),
+            Some(Duration::from_secs(60))
         );
     }
 

@@ -122,6 +122,9 @@ pub struct ProxyCtx {
 struct CacheRequest {
     host: String,
     uri: String,
+    /// Set when the URL is S3-eligible, so a response without an origin TTL
+    /// can still be stored using the S3 cache's configured TTL.
+    s3_ttl: Option<Duration>,
 }
 
 struct TraceInfo {
@@ -978,9 +981,15 @@ impl ProxyHttp for BastionProxy {
                         }
                     }
                     if memory_allowed || s3_allowed {
+                        let s3_ttl = if s3_allowed {
+                            s3.as_ref().map(|s3| s3.default_ttl())
+                        } else {
+                            None
+                        };
                         ctx.cache_request = Some(CacheRequest {
                             host: host_no_port.to_string(),
                             uri: uri.clone(),
+                            s3_ttl,
                         });
                     }
                 }
@@ -1403,11 +1412,12 @@ impl ProxyHttp for BastionProxy {
         }
         if let Some(request) = ctx.cache_request.take() {
             let method = session.req_header().method.as_str();
-            match cache::response_policy(
+            match cache::response_policy_with_default(
                 &session.req_header().headers,
                 &upstream_response.headers,
                 status,
                 method,
+                request.s3_ttl,
             ) {
                 Some(ttl) => {
                     let s3 = self.s3.load_full();
