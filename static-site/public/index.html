@@ -3,11 +3,11 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>SatuData UMS</title>
+    <title>Locked</title>
     <meta name="theme-color" content="#2f318b" />
     <meta
       name="description"
-      content="SatuData UMS. Platform masih terkunci sampai Senin 00:00 UTC."
+      content="This program opens on Monday at 00:00 UTC."
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -15,28 +15,21 @@
       href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css?v=2" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="icon" href="/ums-icon.png" type="image/png" sizes="32x32" />
+    <link rel="apple-touch-icon" href="/ums-icon.png" />
+    <link rel="stylesheet" href="/styles.css?v=4" />
   </head>
   <body>
     <div class="page">
       <header class="app-bar">
-        <a class="brand" href="https://satudata.ums.ac.id" aria-label="SatuData UMS">
-          <span class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 40 40" role="img">
-              <rect width="40" height="40" rx="12" fill="#2f318b" />
-              <rect x="10" y="21" width="4.5" height="9" rx="1.5" fill="#ffffff" />
-              <rect x="17.75" y="16" width="4.5" height="14" rx="1.5" fill="#ffffff" />
-              <rect x="25.5" y="11" width="4.5" height="19" rx="1.5" fill="#ffffff" />
-              <circle cx="27.75" cy="8.5" r="3.5" fill="#ffb800" />
-            </svg>
-          </span>
-          <span class="brand-word">
-            <span class="brand-name">SatuData</span>
-            <span class="brand-tag">UMS</span>
-          </span>
-        </a>
-
+        <img
+          class="ums-mark"
+          src="/ums-icon.png"
+          width="32"
+          height="32"
+          alt="UMS"
+        />
         <span class="status-pill">
           <span class="status-dot" aria-hidden="true"></span>
           Locked
@@ -84,20 +77,16 @@
 
           <div class="card-rule" aria-hidden="true"></div>
 
-          <p class="meta">
-            <span class="meta-strong">SatuData UMS</span>
-            <span class="meta-sep" aria-hidden="true">·</span>
-            Universitas Muhammadiyah Surakarta
-          </p>
+          <p class="meta">Universitas Muhammadiyah Surakarta</p>
         </section>
       </main>
 
       <footer class="foot">
-        <span>Data-driven university</span>
+        <span>System access</span>
         <a href="https://ums.ac.id">ums.ac.id</a>
       </footer>
     </div>
 
-    <script src="/app.js?v=2" defer></script>
+    <script src="/app.js?v=4" defer></script>
   </body>
 </html>
