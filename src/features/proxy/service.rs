@@ -903,12 +903,13 @@ impl ProxyHttp for BastionProxy {
                                     encoding,
                                     object.clone(),
                                 );
+                                let label = if s3.cdn_enabled() { "CDN" } else { "S3" };
                                 if let Some(trace) = ctx.trace.as_mut() {
                                     trace.status = object.status;
-                                    trace.upstream = "s3".to_string();
-                                    trace.compression = "s3".to_string();
+                                    trace.upstream = label.to_ascii_lowercase();
+                                    trace.compression = label.to_ascii_lowercase();
                                 }
-                                return serve_cached(session, &object, &method, "S3").await;
+                                return serve_cached(session, &object, &method, label).await;
                             }
                         }
                     }

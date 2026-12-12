@@ -502,6 +502,10 @@ impl S3Cache {
         });
     }
 
+    pub fn cdn_enabled(&self) -> bool {
+        self.config.cdn_base_url.is_some()
+    }
+
     pub fn max_object_bytes(&self) -> usize {
         self.config.max_object_bytes
     }
