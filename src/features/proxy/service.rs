@@ -960,16 +960,6 @@ impl ProxyHttp for BastionProxy {
                             if let Some(object) =
                                 s3.fetch(host_no_port.as_ref(), &uri, accept, cfg).await
                             {
-                                let encoding = object
-                                    .header("content-encoding")
-                                    .and_then(CachedEncoding::parse)
-                                    .unwrap_or(CachedEncoding::Identity);
-                                self.cache.insert(
-                                    host_no_port.as_ref(),
-                                    &uri,
-                                    encoding,
-                                    object.clone(),
-                                );
                                 let label = if s3.cdn_enabled() { "CDN" } else { "S3" };
                                 if let Some(trace) = ctx.trace.as_mut() {
                                     trace.status = object.status;

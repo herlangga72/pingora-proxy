@@ -282,7 +282,9 @@ impl ResponseCache {
         self.insert_entry(&candidate.host, &candidate.uri, candidate.encoding, entry);
     }
 
-    /// Insert an already-decoded response, used to promote S3 hits into L1.
+    /// Insert an already-decoded response. S3 hits are served directly and
+    /// deliberately never populate the memory cache.
+    #[cfg(test)]
     pub fn insert(&self, host: &str, uri: &str, encoding: CachedEncoding, entry: CachedResponse) {
         if !self.enabled
             || entry.body.len() > self.max_object_bytes
