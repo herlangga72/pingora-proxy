@@ -20,17 +20,20 @@ everyone else's tunnel latency spiked and SSH to the box stalled.
 ## Policy
 
 ```
-wg0 rx  (client uploads)  -> ifb-wgup : cake, 28 Mbit, dual-srchost
-                                        fair share per tunnel IP, ack-filter
-wg0 tx  (client downloads)-> HTB 1:    one class per peer
-                                        rate = 300/npeers, ceil 100 Mbit
-                                        fq_codel leaf per class
-wg0 tx  priority lane     -> HTB 1:99 : 30 Mbit guaranteed, drained first
-                                        matched on DSCP CS4
-eth0 tx  (box's own traffic)-> HTB 1:1 : 28 Mbit, matched on fwmark 0x1
-                                        (panel, proxy, ssh, dns)
-eth0 tx  (forwarded)      -> HTB 1:2  : 900 Mbit ceiling
+wg0 rx  (client uploads)   -> ifb-wgup : cake, 28 Mbit, dual-srchost
+                                         fair share per tunnel IP, ack-filter
+wg0 tx  (client downloads) -> HTB 1:1 root class 300 Mbit
+  1:10 bulk/unclassified              fq_codel, prio 3
+  1:99 interactive lane    30 Mbit    fq_codel, prio 0, DSCP CS4
+  1:N  per peer   rate=300/peers, ceil 100 Mbit, fq_codel, prio 2
+eth0 tx  (box's own traffic) -> HTB 1:1 : 28 Mbit, matched on fwmark 0x1
+eth0 tx  (forwarded)         -> HTB 1:2 : 900 Mbit ceiling
 ```
+
+The per-peer classes must be children of the root class `1:1`, not siblings of
+it. As siblings they were pinned to their `rate` (measured 54 Mbit against a
+100 Mbit ceil); as children they borrow correctly (101.6 and 254 Mbit measured
+against 100 and 250 Mbit ceils).
 
 Interactive packets are marked CS4 by nftables (`table inet wanqos`): DNS, SSH,
 ICMP, and any packet under 300 bytes. They land in the priority lane on the way
@@ -81,19 +84,50 @@ Tunables via environment (put them in `wan-qos.service` if you change them):
 
 ## Verified
 
-* 300 unmarked packets to peer 10.144.240.3 -> landed in that peer's class only.
-* 100 CS4-marked packets -> landed in the priority lane 1:99.
-* Burst to one peer paced to ~75 Mbit (class rate) instead of line rate.
-* Box upload capped at 26.4 Mbit measured; box download unaffected (90 Mbit,
-  matching the unshaped baseline).
-* Deleting the wg0 qdisc by hand -> `wan-qos ensure` restored 5 classes.
-* `systemd-analyze verify` clean; `wan-qos.service` and `wan-qos-ensure.timer` both active, timer firing every 2 min.
+Test harness: a throwaway peer (10.144.240.250) in a network namespace, so the
+traffic really traverses `wg0`. Download source was the box itself
+(`http://10.144.240.1:8081`), which removes external-server noise.
+
+| check | result |
+|---|---|
+| per-client download, `ceil=100` | 101.6 Mbit/s |
+| per-client download, `ceil=250` | 254.0 Mbit/s |
+| same path, shaper off | 1078 Mbit/s |
+| client upload, `UP_MBIT=28` | 29.8 Mbit/s |
+| packets to 10.144.240.3, unmarked | 300/300 into that peer's class |
+| packets to 10.144.240.3, CS4 | 100/100 into priority lane 1:99 |
+| box upload cap | 26.4 Mbit/s; box download unthrottled |
+| `wan-qos ensure` after deleting wg0 qdisc | restored all classes |
+| `systemd-analyze verify` | clean, both units active, timer firing |
+
+Latency of the tunnel client while the link is being hammered (ping to 1.1.1.1,
+`-i 0.2`):
+
+| scenario | ping avg | ping max |
+|---|---|---|
+| idle | 1.40 ms | 2.48 ms |
+| bulk upload, shaped | 1.59 ms | 5.14 ms |
+| bulk upload, unshaped | 6.18 ms | 10.82 ms |
+| bulk download 95 Mbit, shaped | 1.24 ms | 3.45 ms |
+| bulk download 249 Mbit, unshaped | 1.41 ms | 4.17 ms |
+
+Upload is where shaping pays: 6.18 ms average and 10.8 ms worst case becomes
+1.59 / 5.1 ms for the same load, because the upstream is the scarce resource and
+queueing there was previously unbounded.
+
+Cost: a single client is capped at `CLIENT_CEIL` (100 Mbit) instead of taking
+~250-360 Mbit. Raise it if your clients have faster lines than that.
 
 ## Not verified / limits
 
-* No real second client was available to drive concurrent-load tests; per-peer
-  fairness was verified by classification counters, not by two live clients.
-* Downlink capacity was measured multi-stream at ~360 Mbit and fluctuates; rerun
-  the measurement and adjust `DOWN_MBIT` if you see unused headroom.
-* A client's own last mile still buffers. Per-client caps (100 Mbit) stop us from
-  flooding it, but the final queue is their router's problem.
+* Only one test client was used, so per-peer fairness was verified by
+  classification counters plus the per-client ceiling, not by two live clients
+  fighting for the same link.
+* The latency numbers come from a test client on the same host, so the outer
+  UDP leg never crossed the transit network. Real client bufferbloat includes
+  their own last mile, which this box cannot shape.
+* Downlink capacity fluctuates (measured 185-360 Mbit on different runs). Rerun
+  `speedtest-cli` and adjust `DOWN_MBIT` / `CLIENT_CEIL` if you see unused
+  headroom.
+* A client's own last mile still buffers. Per-client caps stop us flooding it,
+  but the final queue is their router's problem.

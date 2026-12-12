@@ -59,7 +59,8 @@ ensure_ifb() {
 
 peer_ips() {
 	[ -x "$WG" ] || { log "wg not found, no per-peer classes"; return 0; }
-	"$WG" show "$TUN" allowed-ips 2>/dev/null | awk 'NF>1 {split($2,a,"/"); print a[1]}' | sort -u
+	"$WG" show "$TUN" allowed-ips 2>/dev/null | awk 'NF>1 {split($2,a,"/"); print a[1]}' |
+		sort -u -t. -k1,1n -k2,2n -k3,3n -k4,4n
 }
 
 mark_interactive() {
@@ -125,14 +126,20 @@ setup_upload() {
 # client downloads: one capped class per peer, plus an interactive lane
 setup_download() {
 	"$TC" qdisc del dev "$TUN" root 2>/dev/null || true
-	"$TC" qdisc replace dev "$TUN" root handle 1: htb default 1 r2q 10
+	"$TC" qdisc replace dev "$TUN" root handle 1: htb default 10 r2q 10
 
+	# root class holds the aggregate; children may borrow up to their ceil
 	"$TC" class replace dev "$TUN" parent 1: classid 1:1 htb \
 		rate "${DOWN_MBIT}mbit" ceil "${DOWN_MBIT}mbit" quantum 1500
-	"$TC" qdisc replace dev "$TUN" parent 1:1 handle 11: fq_codel
+
+	# bulk / unclassified traffic
+	"$TC" class replace dev "$TUN" parent 1:1 classid 1:10 htb \
+		rate "${DOWN_MBIT}mbit" ceil "${DOWN_MBIT}mbit" prio 3 \
+		quantum 1500 burst 30k cburst 30k
+	"$TC" qdisc replace dev "$TUN" parent 1:10 handle 10: fq_codel
 
 	# interactive lane: drained before bulk, escapes the per-client cap
-	"$TC" class replace dev "$TUN" parent 1: classid 1:99 htb \
+	"$TC" class replace dev "$TUN" parent 1:1 classid 1:99 htb \
 		rate "${INTERACTIVE_MBIT}mbit" ceil "${DOWN_MBIT}mbit" prio 0 \
 		quantum 1500 burst 30k cburst 30k
 	"$TC" qdisc replace dev "$TUN" parent 1:99 handle 99: fq_codel
@@ -149,8 +156,8 @@ setup_download() {
 	peers=0
 	for ip in $(peer_ips); do
 		peers=$((peers + 1))
-		"$TC" class replace dev "$TUN" parent 1: classid "1:$i" htb \
-			rate "${share}mbit" ceil "${CLIENT_CEIL}mbit" \
+		"$TC" class replace dev "$TUN" parent 1:1 classid "1:$i" htb \
+			rate "${share}mbit" ceil "${CLIENT_CEIL}mbit" prio 2 \
 			quantum 1500 burst 20k cburst 20k
 		"$TC" qdisc replace dev "$TUN" parent "1:$i" handle "${i}1:" fq_codel
 		"$TC" filter replace dev "$TUN" parent 1: protocol ip prio 2 \
@@ -181,10 +188,10 @@ ensure() {
 		apply
 	else
 		# keep peer classes in sync with the panel's peer list
-		# classes = default + interactive + one per peer
+		# classes = root + bulk + interactive + one per peer
 		n=$("$TC" class show dev "$TUN" 2>/dev/null | grep -c '^class htb 1:' || true)
 		p=$(peer_ips | wc -l)
-		if [ "$n" -ne $((p + 2)) ]; then
+		if [ "$n" -ne $((p + 3)) ]; then
 			log "peer set changed ($p peers, $n classes), resyncing"
 			apply
 		fi
