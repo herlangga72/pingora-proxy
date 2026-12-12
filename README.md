@@ -142,6 +142,7 @@ Optional cache and request-log tuning:
 
 ```ini
 CACHE_ENABLED=1
+# CACHE_ENABLED=1
 CACHE_MAX_BYTES=33554432
 CACHE_MAX_OBJECT_BYTES=2097152
 CACHE_MAX_TTL_SECS=86400
@@ -174,7 +175,7 @@ and backup. Environment variables are not used.
   "secret_key": "<cache-writer-secret>",
   "session_token": "",
   "ttl_secs": 86400,
-  "max_object_bytes": 8388608,
+  "max_object_bytes": 4194304,
   "hosts": ["pdf.example.com", "n8n.example.com"],
   "paths": ["/assets", "/public/static"],
   "extensions": [".js", ".css", ".woff2", ".png"]

@@ -130,7 +130,7 @@ impl ResponseCache {
     pub fn from_env() -> Self {
         let enabled = std::env::var("CACHE_ENABLED")
             .map(|v| !matches!(v.as_str(), "0" | "false" | "no"))
-            .unwrap_or(true);
+            .unwrap_or(false);
         let max_bytes = env_usize("CACHE_MAX_BYTES", 32 * 1024 * 1024).max(1024 * 1024);
         let max_object_bytes =
             env_usize("CACHE_MAX_OBJECT_BYTES", 2 * 1024 * 1024).clamp(1024, max_bytes);
@@ -603,6 +603,12 @@ fn skip_header(name: &HeaderName) -> bool {
 mod tests {
     use super::*;
 
+    fn test_cache() -> ResponseCache {
+        let mut cache = ResponseCache::from_env();
+        cache.enabled = true;
+        cache
+    }
+
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
         for (name, value) in pairs {
@@ -677,7 +683,7 @@ mod tests {
 
     #[test]
     fn stored_entries_expire_and_can_be_keyed_by_encoding() {
-        let cache = ResponseCache::from_env();
+        let cache = test_cache();
         let candidate = CacheCandidate {
             host: "example.test".into(),
             uri: "/a.js".into(),
@@ -700,7 +706,7 @@ mod tests {
 
     #[test]
     fn inserted_responses_are_promoted_and_can_expire() {
-        let cache = ResponseCache::from_env();
+        let cache = test_cache();
         let now = Instant::now();
         cache.insert(
             "example.test",
@@ -731,7 +737,7 @@ mod tests {
 
     #[test]
     fn negative_cache_skips_only_the_marked_url() {
-        let cache = ResponseCache::from_env();
+        let cache = test_cache();
         assert!(cache.should_attempt("example.test", "/"));
         cache.mark_uncacheable("example.test", "/");
         assert!(!cache.should_attempt("example.test", "/"));

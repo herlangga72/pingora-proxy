@@ -525,10 +525,23 @@ impl BastionProxy {
             candidate.body.extend_from_slice(body);
         }
         if end_of_stream {
-            if let Some(s3) = self.s3.load_full() {
-                s3.enqueue_put(&candidate);
+            let s3 = self.s3.load_full();
+            let s3_match = s3
+                .as_ref()
+                .map(|s3| {
+                    s3.matches(
+                        &candidate.host,
+                        candidate.uri.split('?').next().unwrap_or(&candidate.uri),
+                    )
+                })
+                .unwrap_or(false);
+            if s3_match {
+                if let Some(s3) = &s3 {
+                    s3.enqueue_put(&candidate);
+                }
+            } else {
+                self.cache.store(candidate);
             }
-            self.cache.store(candidate);
         } else {
             ctx.cache_candidate = Some(candidate);
         }
@@ -870,7 +883,12 @@ impl ProxyHttp for BastionProxy {
                         .get("accept-encoding")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
-                    let memory_allowed = self.cache.enabled()
+                    let s3_allowed = s3
+                        .as_ref()
+                        .map(|s3| s3.matches(host_no_port.as_ref(), path))
+                        .unwrap_or(false);
+                    let memory_allowed = !s3_allowed
+                        && self.cache.enabled()
                         && self.cache.should_attempt(host_no_port.as_ref(), &uri);
                     if memory_allowed {
                         if let Some(hit) = self.cache.lookup(
@@ -913,10 +931,6 @@ impl ProxyHttp for BastionProxy {
                             }
                         }
                     }
-                    let s3_allowed = s3
-                        .as_ref()
-                        .map(|s3| s3.matches(host_no_port.as_ref(), path))
-                        .unwrap_or(false);
                     if memory_allowed || s3_allowed {
                         ctx.cache_request = Some(CacheRequest {
                             host: host_no_port.to_string(),

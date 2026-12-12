@@ -18,7 +18,7 @@
   let sessionToken = $state('');
   let sessionTokenSet = $state(false);
   let ttlSecs = $state(86400);
-  let maxObjectMb = $state(8);
+  let maxObjectMb = $state(4);
   let hostsText = $state('');
   let pathsText = $state('');
   let extensionsText = $state('');
@@ -47,7 +47,7 @@
     sessionToken = '';
     sessionTokenSet = !!payload.session_token_set;
     ttlSecs = config.ttl_secs ?? 86400;
-    maxObjectMb = Math.round(((config.max_object_bytes ?? 8388608) / 1048576) * 10) / 10;
+    maxObjectMb = Math.round(((config.max_object_bytes ?? 4194304) / 1048576) * 10) / 10;
     hostsText = (config.hosts ?? []).join(', ');
     pathsText = (config.paths ?? []).join(', ');
     extensionsText = (config.extensions ?? []).join(', ');

@@ -31,7 +31,7 @@ fn default_ttl_secs() -> u64 {
 }
 
 fn default_max_object_bytes() -> usize {
-    8 * 1024 * 1024
+    4 * 1024 * 1024
 }
 
 /// The `s3_cache` configuration section. It is stored in the control-plane
