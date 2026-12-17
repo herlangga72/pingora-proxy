@@ -1249,33 +1249,19 @@ pub async fn handle_admin(
     if path == "/api/system/releases" && method == "GET" {
         let repo = std::env::var("UPDATE_REPO")
             .unwrap_or_else(|_| "herlangga72/pingora-proxy".to_string());
-        let url = format!(
-            "https://api.github.com/repos/{repo}/releases?per_page=15"
-        );
+        // The releases Atom feed needs no GitHub API token and is not subject
+        // to the per-IP unauthenticated API rate limit.
+        let url = format!("https://github.com/{repo}/releases.atom");
         let response = http_client
             .get(&url)
             .header("User-Agent", "pingora-proxy")
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", "application/atom+xml")
             .send()
             .await;
         match response {
             Ok(resp) if resp.status().is_success() => {
-                let releases: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
-                let list: Vec<serde_json::Value> = releases
-                    .iter()
-                    .filter_map(|rel| {
-                        let tag = rel["tag_name"].as_str()?;
-                        if !crate::features::webhook::valid_tag(tag) {
-                            return None;
-                        }
-                        Some(serde_json::json!({
-                            "tag": tag,
-                            "name": rel["name"].as_str().unwrap_or(tag),
-                            "published_at": rel["published_at"].as_str().unwrap_or(""),
-                            "prerelease": rel["prerelease"].as_bool().unwrap_or(false),
-                        }))
-                    })
-                    .collect();
+                let xml = resp.text().await.unwrap_or_default();
+                let list = parse_atom_releases(&xml);
                 let payload = serde_json::json!({
                     "repo": repo,
                     "current": env!("PINGORA_VERSION"),
@@ -1291,12 +1277,12 @@ pub async fn handle_admin(
                 .await;
             }
             Ok(resp) => {
-                log::warn!("GitHub releases request failed: {}", resp.status());
+                log::warn!("GitHub releases feed failed: {}", resp.status());
                 return send_response(
                     session,
                     502,
                     "text/plain",
-                    format!("GitHub API returned {}", resp.status()),
+                    format!("GitHub releases feed returned {}", resp.status()),
                     &[],
                 )
                 .await;
@@ -1584,3 +1570,91 @@ const LOGIN_HTML: &str = r#"<!DOCTYPE html><html><head><title>Pingora Admin</tit
 a{display:inline-block;margin-top:1rem;padding:.75rem 1.5rem;background:#3b82f6;color:#fff;text-decoration:none;border-radius:8px;font-weight:600}</style></head>
 <body><div class="card"><h2>Pingora Proxy Admin</h2><p>Sign in with an authorized Google account.</p>
 <a href="/auth/login">Sign in with Google</a></div></body></html>"#;
+
+fn decode_xml_entities(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+fn parse_atom_releases(xml: &str) -> Vec<serde_json::Value> {
+    let mut releases = Vec::new();
+    for entry in xml.split("<entry>").skip(1) {
+        let block = entry.split("</entry>").next().unwrap_or("");
+        let tag = block
+            .split("releases/tag/")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(|value| value.trim().to_string())
+            .or_else(|| {
+                block
+                    .split("<id>")
+                    .nth(1)
+                    .and_then(|rest| rest.split("</id>").next())
+                    .and_then(|id| id.trim().rsplit('/').next())
+                    .map(|value| value.to_string())
+            });
+        let Some(tag) = tag else { continue };
+        if !crate::features::webhook::valid_tag(&tag) {
+            continue;
+        }
+        let name = block
+            .split("<title>")
+            .nth(1)
+            .and_then(|rest| rest.split("</title>").next())
+            .unwrap_or(&tag)
+            .trim();
+        let published_at = block
+            .split("<updated>")
+            .nth(1)
+            .and_then(|rest| rest.split("</updated>").next())
+            .unwrap_or("")
+            .trim();
+        releases.push(serde_json::json!({
+            "tag": tag,
+            "name": decode_xml_entities(name),
+            "published_at": published_at,
+            "prerelease": false,
+        }));
+    }
+    releases
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_atom_releases;
+
+    #[test]
+    fn parses_atom_release_feed() {
+        let xml = r#"<?xml version="1.0"?>
+<feed>
+<entry>
+  <id>tag:github.com,2008:Repository/1/v0.1.8</id>
+  <updated>2026-12-17T15:47:00Z</updated>
+  <link rel="alternate" type="text/html" href="https://github.com/herlangga72/pingora-proxy/releases/tag/v0.1.8"/>
+  <title>PingoraOS v0.1.8 (424f50b)</title>
+</entry>
+<entry>
+  <id>tag:github.com,2008:Repository/1/not-a-tag</id>
+  <updated>2026-12-17T15:32:00Z</updated>
+  <title>noise</title>
+</entry>
+<entry>
+  <id>tag:github.com,2008:Repository/1/v0.1.7</id>
+  <updated>2026-12-17T15:40:00Z</updated>
+  <link rel="alternate" type="text/html" href="https://github.com/herlangga72/pingora-proxy/releases/tag/v0.1.7"/>
+  <title>PingoraOS &amp; v0.1.7</title>
+</entry>
+</feed>"#;
+        let releases = parse_atom_releases(xml);
+        assert_eq!(releases.len(), 2);
+        assert_eq!(releases[0]["tag"], "v0.1.8");
+        assert_eq!(releases[0]["name"], "PingoraOS v0.1.8 (424f50b)");
+        assert_eq!(releases[0]["published_at"], "2026-12-17T15:47:00Z");
+        assert_eq!(releases[1]["tag"], "v0.1.7");
+        assert_eq!(releases[1]["name"], "PingoraOS & v0.1.7");
+    }
+}
