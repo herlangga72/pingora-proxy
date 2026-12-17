@@ -7,6 +7,27 @@
   let version = $state('');
   let upgrading = $state(false);
   let upgradeMsg = $state('');
+  let releases = $state([]);
+  let releasesError = $state('');
+  let loadingReleases = $state(false);
+
+  async function loadReleases() {
+    loadingReleases = true;
+    releasesError = '';
+    try {
+      const res = await fetch('/api/system/releases');
+      if (res.ok) {
+        const data = await res.json();
+        releases = data.releases || [];
+      } else {
+        releasesError = (await res.text()) || 'Cannot load releases';
+      }
+    } catch (err) {
+      releasesError = 'Cannot load releases';
+    } finally {
+      loadingReleases = false;
+    }
+  }
 
   onMount(async () => {
     const res = await fetch('/api/status');
@@ -23,9 +44,10 @@
       };
       version = s.version ?? '';
     }
+    loadReleases();
   });
 
-  async function upgrade() {
+  async function upgrade(tag = '') {
     if (upgrading) return;
     upgrading = true;
     upgradeMsg = '';
@@ -33,7 +55,7 @@
       const res = await fetch('/api/system/upgrade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({})
+        body: JSON.stringify(tag ? { tag } : {})
       });
       if (res.ok) {
         const data = await res.json();
@@ -75,12 +97,33 @@
     Current version: <strong>{version || 'unknown'}</strong>. Installs the latest GitHub release binary, verifies its checksum, then restarts the proxy.
   </div>
   <div class="toolbar-row">
-    <button class="btn primary" onclick={upgrade} disabled={upgrading}>
+    <button class="btn primary" onclick={() => upgrade()} disabled={upgrading}>
       {upgrading ? 'Starting upgrade...' : 'Upgrade to latest'}
+    </button>
+    <button class="btn ghost" onclick={loadReleases} disabled={loadingReleases}>
+      {loadingReleases ? 'Loading...' : 'Refresh releases'}
     </button>
   </div>
   {#if upgradeMsg}
     <div class="muted" style="margin-top:.75rem">{upgradeMsg}</div>
+  {/if}
+  {#if releasesError}
+    <div class="muted" style="margin-top:.75rem">{releasesError}</div>
+  {:else if releases.length}
+    <table style="margin-top:.75rem">
+      <thead><tr><th>Release</th><th>Published</th><th class="right">Action</th></tr></thead>
+      <tbody>
+        {#each releases as rel}
+          <tr>
+            <td class="bold">{rel.tag}{#if rel.prerelease} <span class="muted">pre-release</span>{/if}</td>
+            <td class="muted">{rel.published_at ? new Date(rel.published_at).toLocaleString() : ''}</td>
+            <td class="right">
+              <button class="btn ghost" onclick={() => upgrade(rel.tag)} disabled={upgrading}>Install {rel.tag}</button>
+            </td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
   {/if}
 </div>
 <div class="card" style="margin-top:1rem">

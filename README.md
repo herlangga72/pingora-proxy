@@ -138,7 +138,9 @@ To deploy on demand, run **Actions → Update server → Run workflow** and leav
 the tag empty for the latest release or enter a specific `v*` tag. From the
 server itself, `sudo /usr/local/sbin/pingora-update` does the same. In the
 admin UI, the **System** tab has an **Upgrade to latest** button backed by
-`POST /api/system/upgrade`.
+`POST /api/system/upgrade`. It also lists the remote GitHub releases
+(`GET /api/system/releases`, repository override via `UPDATE_REPO`) and can
+install a specific tag.
 
 ### Install the control plane
 

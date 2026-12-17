@@ -1246,6 +1246,75 @@ pub async fn handle_admin(
         return send_response(session, 200, "application/json", payload.to_string(), &[]).await;
     }
 
+    if path == "/api/system/releases" && method == "GET" {
+        let repo = std::env::var("UPDATE_REPO")
+            .unwrap_or_else(|_| "herlangga72/pingora-proxy".to_string());
+        let url = format!(
+            "https://api.github.com/repos/{repo}/releases?per_page=15"
+        );
+        let response = http_client
+            .get(&url)
+            .header("User-Agent", "pingora-proxy")
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await;
+        match response {
+            Ok(resp) if resp.status().is_success() => {
+                let releases: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
+                let list: Vec<serde_json::Value> = releases
+                    .iter()
+                    .filter_map(|rel| {
+                        let tag = rel["tag_name"].as_str()?;
+                        if !crate::features::webhook::valid_tag(tag) {
+                            return None;
+                        }
+                        Some(serde_json::json!({
+                            "tag": tag,
+                            "name": rel["name"].as_str().unwrap_or(tag),
+                            "published_at": rel["published_at"].as_str().unwrap_or(""),
+                            "prerelease": rel["prerelease"].as_bool().unwrap_or(false),
+                        }))
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "repo": repo,
+                    "current": env!("CARGO_PKG_VERSION"),
+                    "releases": list,
+                });
+                return send_response(
+                    session,
+                    200,
+                    "application/json",
+                    payload.to_string(),
+                    &[],
+                )
+                .await;
+            }
+            Ok(resp) => {
+                log::warn!("GitHub releases request failed: {}", resp.status());
+                return send_response(
+                    session,
+                    502,
+                    "text/plain",
+                    format!("GitHub API returned {}", resp.status()),
+                    &[],
+                )
+                .await;
+            }
+            Err(err) => {
+                log::warn!("GitHub releases request error: {err}");
+                return send_response(
+                    session,
+                    502,
+                    "text/plain",
+                    "Cannot reach GitHub releases",
+                    &[],
+                )
+                .await;
+            }
+        }
+    }
+
     if path == "/api/system/upgrade" && method == "POST" {
         let Some(body_buf) = read_admin_body(session).await? else {
             return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
