@@ -1235,6 +1235,7 @@ pub async fn handle_admin(
             .unwrap_or(0.0);
         let upstreams_snapshot = statuses.lock().map(|g| g.clone()).unwrap_or_default();
         let payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
             "rss_mb": (rss_mb * 10.0).round() / 10.0,
             "heap_mb": (heap_mb * 10.0).round() / 10.0,
             "active_conns": active_conns.load(Ordering::Relaxed),
@@ -1243,6 +1244,64 @@ pub async fn handle_admin(
             "upstreams": upstreams_snapshot
         });
         return send_response(session, 200, "application/json", payload.to_string(), &[]).await;
+    }
+
+    if path == "/api/system/upgrade" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let tag = if body_buf.is_empty() {
+            None
+        } else {
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+                return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+            };
+            match val.get("tag").and_then(|v| v.as_str()) {
+                Some(tag) if !tag.is_empty() && crate::features::webhook::valid_tag(tag) => {
+                    Some(tag.to_string())
+                }
+                Some(tag) if !tag.is_empty() => {
+                    return send_response(session, 400, "text/plain", "Invalid tag", &[]).await;
+                }
+                _ => None,
+            }
+        };
+        match crate::features::webhook::start_update(tag.as_deref()) {
+            Ok(()) => {
+                log::info!(
+                    "admin {} triggered upgrade to {}",
+                    user_email,
+                    tag.as_deref().unwrap_or("latest")
+                );
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "tag": tag.unwrap_or_else(|| "latest".to_string())
+                });
+                return send_response(session, 202, "application/json", payload.to_string(), &[])
+                    .await;
+            }
+            Err(crate::features::webhook::StartError::Running) => {
+                return send_response(
+                    session,
+                    409,
+                    "text/plain",
+                    "An update is already running",
+                    &[],
+                )
+                .await;
+            }
+            Err(crate::features::webhook::StartError::Lock(err)) => {
+                log::error!("cannot start update: {err}");
+                return send_response(
+                    session,
+                    500,
+                    "text/plain",
+                    "Cannot lock update",
+                    &[],
+                )
+                .await;
+            }
+        }
     }
 
     if path == "/api/connections" && method == "GET" {

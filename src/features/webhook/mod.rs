@@ -146,15 +146,43 @@ fn try_lock(path: &str) -> std::io::Result<Option<File>> {
     }
 }
 
-fn spawn_update(tag: String, script: String, lock: File) {
+fn spawn_update(tag: Option<String>, script: String, lock: File) {
     std::thread::spawn(move || {
-        log::info!("release webhook: starting update for {tag}");
-        match Command::new(&script).env("TAG", &tag).status() {
-            Ok(status) => log::info!("release webhook: update {tag} exited with {status}"),
+        let label = tag.as_deref().unwrap_or("latest");
+        log::info!("release webhook: starting update for {label}");
+        let mut cmd = Command::new(&script);
+        if let Some(tag) = &tag {
+            cmd.env("TAG", tag);
+        }
+        match cmd.status() {
+            Ok(status) => log::info!("release webhook: update {label} exited with {status}"),
             Err(err) => log::error!("release webhook: cannot run {script}: {err}"),
         }
         drop(lock);
     });
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartError {
+    Running,
+    Lock(String),
+}
+
+/// Start the updater in the background. `tag` of `None` installs the latest
+/// release. Returns an error when another update already holds the lock.
+pub fn start_update(tag: Option<&str>) -> Result<(), StartError> {
+    let config = load_config();
+    let lock = match try_lock(&config.lock_file) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Err(StartError::Running),
+        Err(err) => return Err(StartError::Lock(err.to_string())),
+    };
+    spawn_update(
+        tag.map(str::to_string),
+        config.update_script.clone(),
+        lock,
+    );
+    Ok(())
 }
 
 async fn json_response(
@@ -262,7 +290,7 @@ pub async fn handle(session: &mut Session) -> Result<bool> {
 
     // The spawned thread holds the lock File until the updater exits.
     log::info!("release webhook: accepted {tag}");
-    spawn_update(tag.clone(), config.update_script.clone(), lock);
+    spawn_update(Some(tag.clone()), config.update_script.clone(), lock);
     json_response(session, 202, serde_json::json!({"ok": true, "tag": tag})).await
 }
 

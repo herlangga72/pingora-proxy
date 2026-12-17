@@ -136,7 +136,9 @@ and writes `/etc/pingora-proxy/webhook.env` (mode `0600`) with a generated
 
 To deploy on demand, run **Actions → Update server → Run workflow** and leave
 the tag empty for the latest release or enter a specific `v*` tag. From the
-server itself, `sudo /usr/local/sbin/pingora-update` does the same.
+server itself, `sudo /usr/local/sbin/pingora-update` does the same. In the
+admin UI, the **System** tab has an **Upgrade to latest** button backed by
+`POST /api/system/upgrade`.
 
 ### Install the control plane
 
