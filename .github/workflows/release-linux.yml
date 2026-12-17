@@ -216,11 +216,14 @@ jobs:
       - name: Package
         run: |
           mkdir -p dist
+          base="pingora-proxy-linux-${{ matrix.name }}"
           cp "target/${{ matrix.target }}/release/pingora-proxy" \
-            "dist/pingora-proxy-linux-${{ matrix.name }}-${{ steps.short-sha.outputs.sha }}"
+            "dist/${base}-${{ steps.short-sha.outputs.sha }}"
+          cp "dist/${base}-${{ steps.short-sha.outputs.sha }}" "dist/${base}"
           cd dist
-          sha256sum "pingora-proxy-linux-${{ matrix.name }}-${{ steps.short-sha.outputs.sha }}" \
-            > "pingora-proxy-linux-${{ matrix.name }}-${{ steps.short-sha.outputs.sha }}.sha256"
+          sha256sum "${base}-${{ steps.short-sha.outputs.sha }}" \
+            > "${base}-${{ steps.short-sha.outputs.sha }}.sha256"
+          sha256sum "${base}" > "${base}.sha256"
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
