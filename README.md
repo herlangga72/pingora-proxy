@@ -101,14 +101,12 @@ cd frontend && npm install && npm run build && cd ..
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 ```
 
-The `Linux builds` GitHub Actions workflow publishes five binaries on a `v*`
-tag: `x86_64-v3`, `x86_64-v2`, `x86_64-generic`, `aarch64`, and `armv7` (hard
-float). It builds the frontend once and passes the result to every Rust job.
-Use `x86_64-v3` on modern CPUs, `v2` on older x86-64 machines, and the generic
-build when the target CPU is unknown.
+The `Linux builds` GitHub Actions workflow publishes a single `x86_64-v3`
+binary on a `v*` tag. It builds the frontend once and embeds it in the Rust
+binary. The target requires an x86-64 CPU with the v3 feature set (AVX2).
 
 Every push to `master` (and `production`) creates the next patch release tag
-(`v0.1.0` to `v0.1.1`), builds all five targets, publishes the binaries to
+(`v0.1.0` to `v0.1.1`), builds the binary, publishes it to
 the GitHub release, and triggers the server update webhook automatically.
 
 ### Automatic server updates

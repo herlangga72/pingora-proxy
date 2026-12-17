@@ -128,43 +128,9 @@ jobs:
           retention-days: 1
 
   build:
-    name: ${{ matrix.name }}
+    name: x86_64-v3
     needs: [frontend, version]
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: x86_64-v3
-            runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            rustflags: -C target-cpu=x86-64-v3
-            linker: -C link-arg=-fuse-ld=lld
-            cross: false
-          - name: x86_64-v2
-            runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            rustflags: -C target-cpu=x86-64-v2
-            linker: -C link-arg=-fuse-ld=lld
-            cross: false
-          - name: x86_64-generic
-            runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            rustflags: ""
-            linker: -C link-arg=-fuse-ld=lld
-            cross: false
-          - name: aarch64
-            runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            rustflags: ""
-            linker: -C link-arg=-fuse-ld=lld
-            cross: false
-          - name: armv7
-            runner: ubuntu-22.04
-            target: armv7-unknown-linux-gnueabihf
-            rustflags: ""
-            linker: ""
-            cross: true
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -177,26 +143,18 @@ jobs:
           path: frontend/build
 
       - name: Install native build dependencies
-        if: ${{ !matrix.cross }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libssl-dev lld pkg-config
-
-      - name: Install Rust target
-        run: rustup target add ${{ matrix.target }}
 
       - name: Short commit
         id: short-sha
         run: echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
-      - name: Install cross
-        if: matrix.cross
-        run: cargo install cross --locked
-
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.name }}
+          key: x86_64-v3
           workspaces: ". -> target"
 
       - name: Download Rust crates
@@ -204,21 +162,15 @@ jobs:
 
       - name: Build
         env:
-          RUSTFLAGS: ${{ matrix.rustflags }} ${{ matrix.linker }}
+          RUSTFLAGS: -C target-cpu=x86-64-v3 -C link-arg=-fuse-ld=lld
           PINGORA_VERSION: ${{ needs.version.outputs.tag }}
-        run: |
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --release --locked --offline --target "${{ matrix.target }}" --features vendored-openssl
-          else
-            cargo build --release --locked --offline --target "${{ matrix.target }}"
-          fi
+        run: cargo build --release --locked --offline
 
       - name: Package
         run: |
           mkdir -p dist
-          base="pingora-proxy-linux-${{ matrix.name }}"
-          cp "target/${{ matrix.target }}/release/pingora-proxy" \
-            "dist/${base}-${{ steps.short-sha.outputs.sha }}"
+          base="pingora-proxy-linux-x86_64-v3"
+          cp "target/release/pingora-proxy" "dist/${base}-${{ steps.short-sha.outputs.sha }}"
           cp "dist/${base}-${{ steps.short-sha.outputs.sha }}" "dist/${base}"
           cd dist
           sha256sum "${base}-${{ steps.short-sha.outputs.sha }}" \
@@ -228,7 +180,7 @@ jobs:
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: pingora-proxy-linux-${{ matrix.name }}-${{ steps.short-sha.outputs.sha }}
+          name: pingora-proxy-linux-x86_64-v3-${{ steps.short-sha.outputs.sha }}
           path: dist/*
           if-no-files-found: error
 
