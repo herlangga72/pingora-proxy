@@ -86,7 +86,10 @@ flowchart LR
 - **WireGuard:** list interfaces and peers, add peers with generated keys/PSK,
   remove peers, persist with `wg-quick save`, and use config-file names instead
   of raw keys.
-- **Docker:** list containers, start/stop/restart/pause/unpause, and tail logs.
+- **Docker / Kiri:** list containers, start/stop/restart/pause/unpause, update
+  memory/CPU/PID limits and restart policy, and tail logs. Uses the `docker`
+  CLI or falls back to Kiri's Docker-compatible `kiri` CLI; set
+  `PINGORA_CONTAINER_CLI` to force one explicitly.
 - **Terminal:** xterm.js PTY sessions on the control plane, a node agent, or a
   WireGuard peer.
 

@@ -1,17 +1,146 @@
 use crate::features::nodes::ssh::Target;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
-fn run_for(remote: Option<&Target>, args: &[&str]) -> Result<String, String> {
+const CLI_ENV: &str = "PINGORA_CONTAINER_CLI";
+
+fn binary_exists(name: &str) -> bool {
+    if name.contains('/') || name.contains('\\') {
+        return Path::new(name).is_file();
+    }
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                let candidate = dir.join(name);
+                candidate.is_file()
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn configured_cli() -> Option<String> {
+    std::env::var(CLI_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Kiri exposes a Docker-compatible CLI and socket. Prefer it when the host is
+/// clearly running Kiri, so containers managed by the Kiri daemon are visible
+/// even if Docker Desktop/Engine is not installed or not running.
+fn kiri_is_active() -> bool {
+    for key in ["DOCKER_HOST", "KIRI_SOCKET"] {
+        if let Ok(value) = std::env::var(key) {
+            if value.to_ascii_lowercase().contains("kiri") {
+                return true;
+            }
+        }
+    }
+    if let Ok(context) = std::env::var("DOCKER_CONTEXT") {
+        if context.eq_ignore_ascii_case("kiri") {
+            return true;
+        }
+    }
+    let mut sockets = vec!["/run/kiri/docker.sock".to_string()];
+    if let Some(home) = std::env::var_os("HOME") {
+        sockets.push(
+            Path::new(&home)
+                .join(".kiri/run/docker.sock")
+                .to_string_lossy()
+                .to_string(),
+        );
+    }
+    let kiri_socket = sockets.iter().any(|path| Path::new(path).exists());
+    let default_socket = Path::new("/var/run/docker.sock");
+    if kiri_socket && !default_socket.exists() {
+        return true;
+    }
+    if let Ok(target) = std::fs::read_link(default_socket) {
+        if target
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("kiri")
+        {
+            return true;
+        }
+    }
+    if let Ok(output) = Command::new("docker").args(["context", "show"]).output() {
+        if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "kiri" {
+            return true;
+        }
+    }
+    kiri_socket
+}
+
+fn auto_cli() -> &'static str {
+    static SELECTED: OnceLock<&'static str> = OnceLock::new();
+    *SELECTED.get_or_init(|| {
+        let docker = binary_exists("docker");
+        let kiri = binary_exists("kiri");
+        if !docker && kiri {
+            return "kiri";
+        }
+        if docker && kiri && kiri_is_active() {
+            return "kiri";
+        }
+        "docker"
+    })
+}
+
+fn cli_name(remote: Option<&Target>) -> String {
+    if let Some(configured) = configured_cli() {
+        return configured;
+    }
+    // Over SSH we cannot cheaply inspect the remote host; try Docker first and
+    // fall back to Kiri if that command is missing or its daemon is unreachable.
+    if remote.is_some() {
+        return "docker".to_string();
+    }
+    auto_cli().to_string()
+}
+
+fn fallback_cli(remote: Option<&Target>, current: &str) -> Option<String> {
+    if configured_cli().is_some() {
+        return None;
+    }
+    let other = if current == "kiri" { "docker" } else { "kiri" };
+    if remote.is_none() && !binary_exists(other) {
+        return None;
+    }
+    Some(other.to_string())
+}
+
+fn is_connection_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "cannot connect to the docker daemon",
+        "is the docker daemon running",
+        "cannot run docker",
+        "cannot run kiri",
+        "failed to connect",
+        "dial unix",
+        "docker: not found",
+        "kiri: not found",
+        "command not found",
+        "no such file or directory",
+        "permission denied",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn run_bin(remote: Option<&Target>, bin: &str, args: &[&str]) -> Result<String, String> {
     if let Some(target) = remote {
-        let mut command = vec!["docker"];
+        let mut command = vec![bin];
         command.extend_from_slice(args);
         return target.run(&command);
     }
-    let output = Command::new("docker")
+    let output = Command::new(bin)
         .args(args)
         .output()
-        .map_err(|e| format!("cannot run docker: {e}"))?;
+        .map_err(|e| format!("cannot run {bin}: {e}"))?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stderr.trim().is_empty() {
@@ -23,10 +152,31 @@ fn run_for(remote: Option<&Target>, args: &[&str]) -> Result<String, String> {
     if output.status.success() {
         Ok(text)
     } else if text.trim().is_empty() {
-        Err("docker command failed".to_string())
+        Err(format!("{bin} command failed"))
     } else {
         Err(text.trim().to_string())
     }
+}
+
+fn run_for_cli(remote: Option<&Target>, args: &[&str]) -> Result<(String, String), String> {
+    let primary = cli_name(remote);
+    match run_bin(remote, &primary, args) {
+        Ok(output) => Ok((output, primary)),
+        Err(error) => {
+            if is_connection_error(&error) {
+                if let Some(fallback) = fallback_cli(remote, &primary) {
+                    if let Ok(output) = run_bin(remote, &fallback, args) {
+                        return Ok((output, fallback));
+                    }
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+fn run_for(remote: Option<&Target>, args: &[&str]) -> Result<String, String> {
+    run_for_cli(remote, args).map(|(output, _)| output)
 }
 
 pub fn list() -> Value {
@@ -38,11 +188,11 @@ pub fn list_ssh(target: &Target) -> Value {
 }
 
 fn list_for(remote: Option<&Target>) -> Value {
-    match run_for(
+    match run_for_cli(
         remote,
         &["ps", "-a", "--no-trunc", "--format", "{{json .}}"],
     ) {
-        Ok(output) => {
+        Ok((output, runtime)) => {
             let mut containers = Vec::new();
             for line in output.lines() {
                 let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -60,12 +210,72 @@ fn list_for(remote: Option<&Target>) -> Value {
                     "command": value["Command"],
                     "networks": value["Networks"],
                     "mounts": value["Mounts"],
-                    "labels": value["Labels"]
+                    "labels": value["Labels"],
+                    "memory_limit": 0,
+                    "cpus": null,
+                    "pids_limit": null,
+                    "restart_policy": "",
+                    "restart_max_retries": 0
                 }));
             }
-            json!({ "available": true, "containers": containers, "error": "" })
+            apply_limits(remote, &mut containers);
+            json!({
+                "available": true,
+                "runtime": runtime,
+                "containers": containers,
+                "error": ""
+            })
         }
-        Err(error) => json!({ "available": false, "containers": [], "error": error }),
+        Err(error) => json!({
+            "available": false,
+            "runtime": cli_name(remote),
+            "containers": [],
+            "error": error
+        }),
+    }
+}
+
+/// Merge current resource limits and restart policy from `inspect` so the
+/// update dialog can show what is configured today.
+fn apply_limits(remote: Option<&Target>, containers: &mut [Value]) {
+    let ids: Vec<String> = containers
+        .iter()
+        .filter_map(|c| c["id"].as_str().map(str::to_string))
+        .filter(|id| valid_target(id))
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let mut args: Vec<&str> = vec!["inspect", "--format", "{{json .HostConfig}}"];
+    args.extend(ids.iter().map(String::as_str));
+    let Ok(output) = run_for(remote, &args) else {
+        return;
+    };
+    for (container, line) in containers.iter_mut().zip(output.lines()) {
+        let Ok(config) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let memory = config["Memory"].as_u64().unwrap_or(0);
+        let nano_cpus = config["NanoCpus"].as_u64().unwrap_or(0);
+        let quota = config["CpuQuota"].as_i64().unwrap_or(0);
+        let period = config["CpuPeriod"].as_i64().unwrap_or(0);
+        let cpus = if nano_cpus > 0 {
+            Some(nano_cpus as f64 / 1_000_000_000.0)
+        } else if quota > 0 && period > 0 {
+            Some(quota as f64 / period as f64)
+        } else {
+            None
+        };
+        container["memory_limit"] = json!(memory);
+        container["cpus"] = match cpus {
+            Some(value) => json!(value),
+            None => Value::Null,
+        };
+        container["pids_limit"] = config["PidsLimit"].clone();
+        container["restart_policy"] = json!(config["RestartPolicy"]["Name"].as_str().unwrap_or(""));
+        container["restart_max_retries"] = json!(config["RestartPolicy"]["MaximumRetryCount"]
+            .as_u64()
+            .unwrap_or(0));
     }
 }
 
@@ -83,11 +293,112 @@ fn action_for(remote: Option<&Target>, value: &Value) -> Result<Value, String> {
     if !valid_target(id) {
         return Err("invalid container id or name".to_string());
     }
+    if action == "update" {
+        let args = build_update_args(value, id)?;
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = run_for(remote, &refs)?;
+        return Ok(json!({ "ok": true, "output": output }));
+    }
     if !matches!(action, "start" | "stop" | "restart" | "pause" | "unpause") {
         return Err("unsupported docker action".to_string());
     }
     let output = run_for(remote, &[action, id])?;
     Ok(json!({ "ok": true, "output": output }))
+}
+
+/// Build a validated `docker update` invocation. Kiri reuses this exact syntax
+/// as `kiri update <flags> <container>` to pass through to Docker's update.
+fn build_update_args(value: &Value, id: &str) -> Result<Vec<String>, String> {
+    let mut args = vec!["update".to_string()];
+    let mut changed = false;
+
+    if let Some(memory) = string_field(value, "memory") {
+        if !valid_memory(&memory) {
+            return Err("invalid memory limit (use e.g. 512m or 1g)".to_string());
+        }
+        args.push("--memory".to_string());
+        args.push(memory);
+        changed = true;
+    }
+    if let Some(cpus) = string_field(value, "cpus") {
+        let parsed = cpus
+            .parse::<f64>()
+            .map_err(|_| "invalid cpus value".to_string())?;
+        if !parsed.is_finite() || parsed <= 0.0 || parsed > 1024.0 {
+            return Err("cpus must be between 0 and 1024".to_string());
+        }
+        args.push("--cpus".to_string());
+        args.push(format!("{parsed}"));
+        changed = true;
+    }
+    if let Some(pids) = string_field(value, "pids_limit") {
+        let parsed = pids
+            .parse::<i64>()
+            .map_err(|_| "invalid pids limit".to_string())?;
+        if parsed == 0 || parsed < -1 {
+            return Err("pids limit must be -1 (unlimited) or a positive number".to_string());
+        }
+        args.push("--pids-limit".to_string());
+        args.push(parsed.to_string());
+        changed = true;
+    }
+    if let Some(restart) = string_field(value, "restart") {
+        if !valid_restart_policy(&restart) {
+            return Err(
+                "restart policy must be no, on-failure[:N], always, or unless-stopped".to_string(),
+            );
+        }
+        args.push("--restart".to_string());
+        args.push(restart);
+        changed = true;
+    }
+
+    if !changed {
+        return Err("no container update fields provided".to_string());
+    }
+    args.push(id.to_string());
+    Ok(args)
+}
+
+fn string_field(value: &Value, key: &str) -> Option<String> {
+    let field = value.get(key)?;
+    match field {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn valid_memory(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    let mut number = lower.as_str();
+    for suffix in ["gib", "mib", "kib", "gb", "mb", "kb", "g", "m", "k", "b"] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            number = stripped;
+            break;
+        }
+    }
+    match number.parse::<f64>() {
+        Ok(parsed) => parsed.is_finite() && parsed > 0.0,
+        Err(_) => false,
+    }
+}
+
+fn valid_restart_policy(value: &str) -> bool {
+    match value {
+        "no" | "always" | "unless-stopped" | "on-failure" => true,
+        other => match other.strip_prefix("on-failure:") {
+            Some(retries) => !retries.is_empty() && retries.chars().all(|c| c.is_ascii_digit()),
+            None => false,
+        },
+    }
 }
 
 pub fn logs(value: &Value) -> Result<Value, String> {
@@ -123,4 +434,47 @@ fn valid_target(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_rejects_bad_values() {
+        assert!(build_update_args(&json!({}), "app").is_err());
+        assert!(build_update_args(&json!({ "memory": "512m" }), "app").is_ok());
+        assert!(build_update_args(&json!({ "memory": "-5m" }), "app").is_err());
+        assert!(build_update_args(&json!({ "memory": "lots" }), "app").is_err());
+        assert!(build_update_args(&json!({ "cpus": "1.5" }), "app").is_ok());
+        assert!(build_update_args(&json!({ "cpus": "0" }), "app").is_err());
+        assert!(build_update_args(&json!({ "pids_limit": "-1" }), "app").is_ok());
+        assert!(build_update_args(&json!({ "pids_limit": "0" }), "app").is_err());
+        assert!(build_update_args(&json!({ "restart": "always" }), "app").is_ok());
+        assert!(build_update_args(&json!({ "restart": "often" }), "app").is_err());
+    }
+
+    #[test]
+    fn update_arguments_keep_flag_order() {
+        let args = build_update_args(
+            &json!({ "memory": "1g", "cpus": "2", "pids_limit": "512", "restart": "on-failure:3" }),
+            "web",
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "update",
+                "--memory",
+                "1g",
+                "--cpus",
+                "2",
+                "--pids-limit",
+                "512",
+                "--restart",
+                "on-failure:3",
+                "web"
+            ]
+        );
+    }
 }
