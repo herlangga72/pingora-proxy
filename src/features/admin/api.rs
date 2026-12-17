@@ -341,6 +341,10 @@ pub async fn handle_admin(
         }
     }
 
+    if path == crate::features::webhook::WEBHOOK_PATH {
+        return crate::features::webhook::handle(session).await;
+    }
+
     if path == "/auth/login" {
         let state = oauth.sign_session("oauth_state");
         let redirect_uri = format!("https://{}/auth/callback", oauth.admin_host);
