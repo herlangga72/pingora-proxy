@@ -151,11 +151,32 @@ jobs:
         id: short-sha
         run: echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+      # Downloaded crates depend only on Cargo.lock, so key this cache on the
+      # lockfile alone. Source or workflow edits never trigger a re-download.
+      - name: Cache downloaded Cargo crates
+        uses: actions/cache@v4
         with:
-          key: x86_64-v3
-          workspaces: ". -> target"
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      # Compiled artifacts are kept separate from downloads. The key tracks the
+      # dependency graph and compiler settings, not every source edit, so a
+      # commit reuses dependency builds and only recompiles changed crates.
+      - name: Cache compiled Rust artifacts
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-target-${{ runner.os }}-x86_64-v3-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'build.rs', '.github/workflows/release-linux.yml') }}
+          restore-keys: |
+            cargo-target-${{ runner.os }}-x86_64-v3-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}-
+            cargo-target-${{ runner.os }}-x86_64-v3-
 
       - name: Download Rust crates
         run: cargo fetch --locked
