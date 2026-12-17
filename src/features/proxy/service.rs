@@ -642,7 +642,7 @@ impl BastionProxy {
         out.push_str("# TYPE pingora_build_info gauge\n");
         out.push_str(&format!(
             "pingora_build_info{{version=\"{}\"}} 1\n",
-            metric_label(env!("CARGO_PKG_VERSION"))
+            metric_label(env!("PINGORA_VERSION"))
         ));
         out.push_str("# HELP pingora_node_info Node identity.\n");
         out.push_str("# TYPE pingora_node_info gauge\n");

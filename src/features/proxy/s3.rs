@@ -18,7 +18,7 @@ const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 /// CloudFront (and WAFs in front of it) can reject requests that carry no
 /// `User-Agent`. reqwest does not set one by default, which turned every L2
 /// read into a silent miss. Sign with a stable agent instead.
-const USER_AGENT: &str = concat!("pingora-proxy/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("pingora-proxy/", env!("PINGORA_VERSION"));
 
 pub const S3_CONFIG_KEY: &str = "s3_cache";
 pub const S3_CONFIG_FILE: &str = "/etc/pingora-proxy/s3-cache.json";

@@ -205,6 +205,7 @@ jobs:
       - name: Build
         env:
           RUSTFLAGS: ${{ matrix.rustflags }} ${{ matrix.linker }}
+          PINGORA_VERSION: ${{ needs.version.outputs.tag }}
         run: |
           if [ "${{ matrix.cross }}" = "true" ]; then
             cross build --release --locked --offline --target "${{ matrix.target }}" --features vendored-openssl

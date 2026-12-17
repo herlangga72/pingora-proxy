@@ -1235,7 +1235,7 @@ pub async fn handle_admin(
             .unwrap_or(0.0);
         let upstreams_snapshot = statuses.lock().map(|g| g.clone()).unwrap_or_default();
         let payload = serde_json::json!({
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": env!("PINGORA_VERSION"),
             "rss_mb": (rss_mb * 10.0).round() / 10.0,
             "heap_mb": (heap_mb * 10.0).round() / 10.0,
             "active_conns": active_conns.load(Ordering::Relaxed),
@@ -1278,7 +1278,7 @@ pub async fn handle_admin(
                     .collect();
                 let payload = serde_json::json!({
                     "repo": repo,
-                    "current": env!("CARGO_PKG_VERSION"),
+                    "current": env!("PINGORA_VERSION"),
                     "releases": list,
                 });
                 return send_response(
