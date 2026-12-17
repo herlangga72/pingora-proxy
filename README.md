@@ -111,6 +111,33 @@ Merging into the `production` branch creates the next patch release tag
 (`v0.1.0` to `v0.1.1`), builds all five targets, and publishes the binaries to
 the GitHub release automatically.
 
+### Automatic server updates
+
+The release workflow sends a signed webhook to the control plane after the
+binaries are attached. The receiver verifies the HMAC, ignores anything except
+a published `v*` release, and runs `update-from-release.sh` with that tag.
+
+Install the receiver on the server as root:
+
+```bash
+sudo deploy/install-release-webhook.sh
+```
+
+The installer copies `pingora-update` (the release updater) and the webhook
+service, writes `/etc/pingora-proxy/webhook.env` with a generated secret, and
+starts `github-release-webhook.service` on `127.0.0.1:8099`. Expose
+`/webhook/github` on the admin host with a route to `127.0.0.1:8099`, then set
+two repository secrets:
+
+| Secret | Value |
+|---|---|
+| `UPDATE_WEBHOOK_URL` | public URL ending at `/webhook/github` |
+| `UPDATE_WEBHOOK_SECRET` | `GITHUB_WEBHOOK_SECRET` from `/etc/pingora-proxy/webhook.env` |
+
+To deploy on demand, run **Actions → Update server → Run workflow** and leave
+the tag empty for the latest release or enter a specific `v*` tag. From the
+server itself, `sudo /usr/local/sbin/pingora-update` does the same.
+
 ### Install the control plane
 
 ```bash
