@@ -173,7 +173,18 @@ pub async fn handle_local(session: &mut Session) -> Result<bool> {
             let cursor = query_param(&query, "cursor")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            match terminal::TerminalManager::global().output(&id, cursor) {
+            let wait_ms = query_param(&query, "wait")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(25_000);
+            let result = if wait_ms > 0 {
+                terminal::TerminalManager::global()
+                    .wait_output(&id, cursor, Duration::from_millis(wait_ms))
+                    .await
+            } else {
+                terminal::TerminalManager::global().output(&id, cursor)
+            };
+            match result {
                 Ok((cursor, data, alive)) => {
                     let response = serde_json::json!({
                         "cursor": cursor,
@@ -409,7 +420,18 @@ async fn handle_ssh_manage(
             let cursor = query_param(query, "cursor")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            match terminal::TerminalManager::global().output(&id, cursor) {
+            let wait_ms = query_param(query, "wait")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(25_000);
+            let result = if wait_ms > 0 {
+                terminal::TerminalManager::global()
+                    .wait_output(&id, cursor, Duration::from_millis(wait_ms))
+                    .await
+            } else {
+                terminal::TerminalManager::global().output(&id, cursor)
+            };
+            match result {
                 Ok((cursor, data, alive)) => {
                     let response = serde_json::json!({
                         "cursor": cursor,

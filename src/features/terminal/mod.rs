@@ -7,7 +7,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_SESSIONS: usize = 4;
@@ -47,6 +48,7 @@ struct Session {
     child: Arc<Mutex<Child>>,
     output: Arc<Mutex<OutputBuffer>>,
     alive: Arc<AtomicBool>,
+    notify: Arc<Notify>,
     last_active: AtomicU64,
 }
 
@@ -113,8 +115,10 @@ impl TerminalManager {
             .map_err(|e| format!("pty reader clone: {e}"))?;
         let output = Arc::new(Mutex::new(OutputBuffer::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let notify = Arc::new(Notify::new());
         let read_output = Arc::clone(&output);
         let read_alive = Arc::clone(&alive);
+        let read_notify = Arc::clone(&notify);
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut command = Command::new(&program);
@@ -175,12 +179,14 @@ impl TerminalManager {
                         if let Ok(mut guard) = read_output.lock() {
                             guard.push(&buf[..n]);
                         }
+                        read_notify.notify_one();
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
             read_alive.store(false, Ordering::SeqCst);
+            read_notify.notify_one();
         });
         let child = spawn_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -192,6 +198,7 @@ impl TerminalManager {
             child: Arc::new(Mutex::new(child)),
             output,
             alive,
+            notify,
             last_active: AtomicU64::new(now_unix()),
         });
         sessions.insert(id.clone(), session);
@@ -239,6 +246,45 @@ impl TerminalManager {
 
     pub fn output(&self, id: &str, cursor: u64) -> Result<(u64, Vec<u8>, bool), String> {
         let session = self.session(id)?;
+        self.read_output(&session, cursor)
+    }
+
+    /// Wait up to `wait` for new output past `cursor`. Used by the HTTP
+    /// long-poll endpoint so the browser gets bytes as soon as the PTY reader
+    /// sees them instead of sleeping between fixed-interval polls.
+    pub async fn wait_output(
+        &self,
+        id: &str,
+        cursor: u64,
+        wait: Duration,
+    ) -> Result<(u64, Vec<u8>, bool), String> {
+        let session = self.session(id)?;
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let (total, data, alive) = self.read_output(&session, cursor)?;
+            if !data.is_empty() || !alive || wait.is_zero() {
+                return Ok((total, data, alive));
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok((total, data, alive));
+            }
+            // `notify_one` stores a permit when no waiter is registered, so a
+            // push between the read above and this await is not lost.
+            if tokio::time::timeout(remaining, session.notify.notified())
+                .await
+                .is_err()
+            {
+                return self.read_output(&session, cursor);
+            }
+        }
+    }
+
+    fn read_output(
+        &self,
+        session: &Arc<Session>,
+        cursor: u64,
+    ) -> Result<(u64, Vec<u8>, bool), String> {
         session.last_active.store(now_unix(), Ordering::Relaxed);
         let (total, data) = session
             .output
@@ -369,5 +415,37 @@ mod tests {
         }
         manager.close(&id).unwrap();
         assert!(seen);
+    }
+
+    #[test]
+    fn long_poll_wakes_when_output_arrives() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let manager = Arc::new(TerminalManager::new());
+            let id = manager.create(80, 24).unwrap();
+            // Drain the shell prompt so the wait below blocks on new output.
+            std::thread::sleep(Duration::from_millis(200));
+            let (drained, _, _) = manager.output(&id, 0).unwrap();
+            let started = std::time::Instant::now();
+            let writer_manager = Arc::clone(&manager);
+            let writer_id = id.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                writer_manager
+                    .input(&writer_id, b"printf 'wake-ok\\n'\r")
+                    .unwrap();
+            });
+            let (_, data, alive) = manager
+                .wait_output(&id, drained, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(alive);
+            assert!(String::from_utf8_lossy(&data).contains("wake-ok"));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            manager.close(&id).unwrap();
+        });
     }
 }

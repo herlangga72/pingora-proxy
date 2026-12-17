@@ -16,6 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 #[derive(RustEmbed)]
@@ -682,7 +683,18 @@ pub async fn handle_admin(
         let cursor = query_param(&query, "cursor")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
-        return match terminal::TerminalManager::global().output(&id, cursor) {
+        let wait_ms = query_param(&query, "wait")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(25_000);
+        let result = if wait_ms > 0 {
+            terminal::TerminalManager::global()
+                .wait_output(&id, cursor, Duration::from_millis(wait_ms))
+                .await
+        } else {
+            terminal::TerminalManager::global().output(&id, cursor)
+        };
+        return match result {
             Ok((cursor, data, alive)) => {
                 let response = serde_json::json!({
                     "cursor": cursor,
@@ -1267,14 +1279,8 @@ pub async fn handle_admin(
                     "current": env!("PINGORA_VERSION"),
                     "releases": list,
                 });
-                return send_response(
-                    session,
-                    200,
-                    "application/json",
-                    payload.to_string(),
-                    &[],
-                )
-                .await;
+                return send_response(session, 200, "application/json", payload.to_string(), &[])
+                    .await;
             }
             Ok(resp) => {
                 log::warn!("GitHub releases feed failed: {}", resp.status());
@@ -1347,14 +1353,7 @@ pub async fn handle_admin(
             }
             Err(crate::features::webhook::StartError::Lock(err)) => {
                 log::error!("cannot start update: {err}");
-                return send_response(
-                    session,
-                    500,
-                    "text/plain",
-                    "Cannot lock update",
-                    &[],
-                )
-                .await;
+                return send_response(session, 500, "text/plain", "Cannot lock update", &[]).await;
             }
         }
     }

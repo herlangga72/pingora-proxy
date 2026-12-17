@@ -14,6 +14,11 @@
   let cursor = 0;
   let pollTimer;
   let pollGeneration = 0;
+  let pollAbort = null;
+  let inputQueue = [];
+  let inputTimer = null;
+  let inputSending = false;
+  let inputGeneration = 0;
   let resizeTimer;
   let targetNode = $state(initialTarget || '');
   let sessionTarget = '';
@@ -90,6 +95,7 @@
 
   async function connect() {
     if (sessionId) await disconnect();
+    resetInput();
     status = 'connecting';
     term.writeln('\x1b[2mConnecting to server shell...\x1b[0m');
     const connectTarget = targetNode;
@@ -116,6 +122,7 @@
 
   async function disconnect() {
     stopPoll();
+    resetInput();
     const id = sessionId;
     const target = sessionTarget;
     sessionId = null;
@@ -133,43 +140,105 @@
   function stopPoll() {
     clearTimeout(pollTimer);
     pollGeneration += 1;
+    pollAbort?.abort();
+    pollAbort = null;
+  }
+
+  function resetInput() {
+    inputGeneration += 1;
+    clearTimeout(inputTimer);
+    inputTimer = null;
+    inputQueue = [];
+    inputSending = false;
   }
 
   async function poll(generation) {
-    if (!sessionId || generation !== pollGeneration) return;
-    const id = sessionId;
-    const res = await fetch(
-      endpointFor(sessionTarget, `terminal/output?id=${encodeURIComponent(id)}&cursor=${cursor}`)
-    );
-    if (!sessionId || sessionId !== id || generation !== pollGeneration) return;
-    if (!res.ok) {
-      status = 'error';
-      term.writeln(`\r\n\x1b[31m${await res.text()}\x1b[0m`);
-      return;
+    while (sessionId && generation === pollGeneration) {
+      const id = sessionId;
+      const target = sessionTarget;
+      const controller = new AbortController();
+      pollAbort = controller;
+      let res;
+      try {
+        // Long poll: the server holds this request until the PTY produces
+        // output, so keystrokes come back at network latency instead of
+        // waiting for a fixed poll interval.
+        res = await fetch(
+          endpointFor(
+            target,
+            `terminal/output?id=${encodeURIComponent(id)}&cursor=${cursor}&wait=20000`
+          ),
+          { signal: controller.signal }
+        );
+      } catch {
+        if (controller.signal.aborted || generation !== pollGeneration) return;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        continue;
+      }
+      if (pollAbort === controller) pollAbort = null;
+      if (!sessionId || sessionId !== id || generation !== pollGeneration) return;
+      if (!res.ok) {
+        status = 'error';
+        term.writeln(`\r\n\x1b[31m${await res.text()}\x1b[0m`);
+        return;
+      }
+      const data = await res.json();
+      cursor = data.cursor;
+      if (data.data) {
+        const raw = atob(data.data);
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+        term.write(bytes);
+      }
+      if (!data.alive) {
+        status = 'exited';
+        return;
+      }
     }
-    const data = await res.json();
-    cursor = data.cursor;
-    if (data.data) {
-      const raw = atob(data.data);
-      const bytes = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
-      term.write(bytes);
-    }
-    if (!data.alive) {
-      status = 'exited';
-      return;
-    }
-    pollTimer = setTimeout(() => poll(generation), 90);
   }
 
-  async function sendInput(data) {
+  function sendInput(data) {
     if (!sessionId) return;
-    const res = await fetch(endpointFor(sessionTarget, 'terminal/input'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: sessionId, data: bytesToBase64(new TextEncoder().encode(data)) })
-    }).catch(() => null);
-    if (res && !res.ok) status = 'error';
+    inputQueue.push(new TextEncoder().encode(data));
+    // Send the first keystroke immediately; anything typed while that
+    // request is in flight is coalesced into the next one, and requests are
+    // serialized so characters can never arrive out of order.
+    if (!inputTimer && !inputSending) inputTimer = setTimeout(flushInput, 0);
+  }
+
+  async function flushInput() {
+    inputTimer = null;
+    if (inputSending || !sessionId || inputQueue.length === 0) return;
+    inputSending = true;
+    const generation = inputGeneration;
+    const id = sessionId;
+    const target = sessionTarget;
+    try {
+      while (inputQueue.length && inputGeneration === generation && sessionId === id) {
+        const pending = inputQueue;
+        inputQueue = [];
+        const bytes = new Uint8Array(pending.reduce((total, chunk) => total + chunk.length, 0));
+        let offset = 0;
+        for (const chunk of pending) {
+          bytes.set(chunk, offset);
+          offset += chunk.length;
+        }
+        const res = await fetch(endpointFor(target, 'terminal/input'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id, data: bytesToBase64(bytes) })
+        }).catch(() => null);
+        if (!res || !res.ok) {
+          if (sessionId === id) status = 'error';
+          break;
+        }
+      }
+    } finally {
+      if (inputGeneration === generation) {
+        inputSending = false;
+        if (inputQueue.length && sessionId) inputTimer = setTimeout(flushInput, 0);
+      }
+    }
   }
 
   function scheduleResize() {

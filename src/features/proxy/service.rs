@@ -821,23 +821,27 @@ impl ProxyHttp for BastionProxy {
                 .map(|p| p.as_str())
                 .unwrap_or("/")
                 .to_string();
-            ctx.trace = Some(TraceInfo {
-                id: self.conn_log.new_id(&client_ip),
-                node: self.conn_log.node().to_string(),
-                ts_unix: unix_secs(),
-                start: Instant::now(),
-                client: client_ip.clone(),
-                method: method.to_string(),
-                scheme: if is_tls { "https" } else { "http" }.to_string(),
-                host: host.clone(),
-                uri,
-                request_headers: redacted_headers(&session.req_header().headers),
-                response_headers: Vec::new(),
-                stripped_headers: Vec::new(),
-                upstream: String::new(),
-                status: 0,
-                compression: String::new(),
-            });
+            // Terminal polling and keystrokes are high frequency and would
+            // dominate the private request log, so skip tracing them entirely.
+            if !uri.contains("/terminal/") {
+                ctx.trace = Some(TraceInfo {
+                    id: self.conn_log.new_id(&client_ip),
+                    node: self.conn_log.node().to_string(),
+                    ts_unix: unix_secs(),
+                    start: Instant::now(),
+                    client: client_ip.clone(),
+                    method: method.to_string(),
+                    scheme: if is_tls { "https" } else { "http" }.to_string(),
+                    host: host.clone(),
+                    uri,
+                    request_headers: redacted_headers(&session.req_header().headers),
+                    response_headers: Vec::new(),
+                    stripped_headers: Vec::new(),
+                    upstream: String::new(),
+                    status: 0,
+                    compression: String::new(),
+                });
+            }
         }
 
         let is_admin = host_no_port.as_ref() == self.oauth.admin_host.as_str();
@@ -1513,11 +1517,6 @@ impl ProxyHttp for BastionProxy {
             }
         }
         if let Some(trace) = ctx.trace.take() {
-            // Terminal polling is intentionally high frequency and would
-            // otherwise dominate the private request log.
-            if trace.uri.contains("/terminal/output") {
-                return;
-            }
             let status = if status == 0 { trace.status } else { status };
             let duration_ms = trace.start.elapsed().as_millis() as u64;
             let body_hash = if ctx.body_sample.is_empty() {
