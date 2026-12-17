@@ -15,7 +15,15 @@ if [ "$(id -u)" -ne 0 ]; then
 	exit 1
 fi
 
-install -m 0755 "$here/update-from-release.sh" /usr/local/sbin/pingora-update
+if [ -f "$here/update-from-release.sh" ]; then
+	update_src="$here/update-from-release.sh"
+elif [ -f "$here/pingora-update" ]; then
+	update_src="$here/pingora-update"
+else
+	echo "missing update-from-release.sh next to this script" >&2
+	exit 1
+fi
+install -m 0755 "$update_src" /usr/local/sbin/pingora-update
 
 mkdir -p /etc/pingora-proxy
 env_file=/etc/pingora-proxy/webhook.env
