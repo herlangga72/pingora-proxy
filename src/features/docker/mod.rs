@@ -152,8 +152,18 @@ fn primary_cli(remote: Option<&Target>) -> Cli {
             label: "docker",
         };
     }
-    if binary_exists("docker") {
-        if let Some(target) = kiri_target() {
+    let docker_ok = binary_exists("docker");
+    let kiri_ok = binary_exists("kiri");
+    let kiri_active = kiri_target();
+    if kiri_ok && (!docker_ok || kiri_active.is_some()) {
+        return Cli {
+            bin: "kiri".to_string(),
+            envs: Vec::new(),
+            label: "kiri",
+        };
+    }
+    if docker_ok {
+        if let Some(target) = kiri_active {
             return target;
         }
         return Cli {
@@ -162,7 +172,7 @@ fn primary_cli(remote: Option<&Target>) -> Cli {
             label: "docker",
         };
     }
-    if binary_exists("kiri") {
+    if kiri_ok {
         return Cli {
             bin: "kiri".to_string(),
             envs: Vec::new(),
@@ -313,13 +323,14 @@ fn run_for(remote: Option<&Target>, args: &[&str]) -> Result<String, String> {
     run_for_cli(remote, args).map(|(output, _)| output)
 }
 
-/// When only Kiri is installed (no Docker CLI), talk to Kiri's Docker Engine
-/// API over its Unix socket directly. The `kiri` wrapper itself needs a Docker
-/// CLI on PATH and fails with "no docker CLI found" otherwise.
+/// When no container CLI is installed at all, talk to Kiri's Docker Engine API
+/// over its Unix socket directly. When the `kiri` command is present we try it
+/// first and fall back to this API if the wrapper cannot find a Docker CLI.
 fn use_kiri_api(remote: Option<&Target>) -> bool {
     remote.is_none()
         && configured_cli().is_none()
         && !binary_exists("docker")
+        && !binary_exists("kiri")
         && kiri_api::available()
 }
 
@@ -373,12 +384,17 @@ fn list_for(remote: Option<&Target>) -> Value {
                 "error": ""
             })
         }
-        Err(error) => json!({
-            "available": false,
-            "runtime": primary_cli(remote).label,
-            "containers": [],
-            "error": error
-        }),
+        Err(error) => {
+            if remote.is_none() && kiri_api::available() && is_connection_error(&error) {
+                return kiri_api::list();
+            }
+            json!({
+                "available": false,
+                "runtime": primary_cli(remote).label,
+                "containers": [],
+                "error": error
+            })
+        }
     }
 }
 
@@ -438,6 +454,18 @@ fn action_for(remote: Option<&Target>, value: &Value) -> Result<Value, String> {
     if use_kiri_api(remote) {
         return kiri_api::action(value);
     }
+    match action_cli(remote, value) {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            if remote.is_none() && kiri_api::available() && is_connection_error(&error) {
+                return kiri_api::action(value);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn action_cli(remote: Option<&Target>, value: &Value) -> Result<Value, String> {
     let id = value["id"].as_str().unwrap_or("").trim();
     let action = value["action"].as_str().unwrap_or("").trim();
     if !valid_target(id) {
@@ -563,6 +591,18 @@ fn logs_for(remote: Option<&Target>, value: &Value) -> Result<Value, String> {
     if use_kiri_api(remote) {
         return kiri_api::logs(value);
     }
+    match logs_cli(remote, value) {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            if remote.is_none() && kiri_api::available() && is_connection_error(&error) {
+                return kiri_api::logs(value);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn logs_cli(remote: Option<&Target>, value: &Value) -> Result<Value, String> {
     let id = value["id"].as_str().unwrap_or("").trim();
     if !valid_target(id) {
         return Err("invalid container id or name".to_string());

@@ -90,10 +90,10 @@ flowchart LR
   remove peers, persist with `wg-quick save`, and use config-file names instead
   of raw keys.
 - **Docker / Kiri:** list containers, start/stop/restart/pause/unpause, update
-  memory/CPU/PID limits and restart policy, and tail logs. Uses the `docker`
-  CLI, points it at Kiri's socket, or talks to Kiri's Docker Engine API
-  directly when no Docker CLI is installed; set `PINGORA_CONTAINER_CLI` to
-  force one explicitly.
+  memory/CPU/PID limits and restart policy, and tail logs. Prefers the `kiri`
+  command when Kiri is active, otherwise the `docker` CLI pointed at Kiri's
+  socket, and falls back to Kiri's Docker Engine API directly when the CLI
+  cannot find Docker; set `PINGORA_CONTAINER_CLI` to force one explicitly.
 - **Terminal:** xterm.js PTY sessions on the control plane, a node agent, or a
   WireGuard peer.
 
