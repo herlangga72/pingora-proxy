@@ -67,7 +67,10 @@ flowchart LR
   migration flags. Legacy JSON files are imported once.
 - Google OAuth 2.0 with signed `HttpOnly; Secure; SameSite=Lax` sessions,
   allowlist, OAuth state cookie, and origin checks on mutations.
-- Automated Let's Encrypt issuance for webroot and wildcard DNS domains.
+- Automated Let's Encrypt issuance with webroot, standalone, or DNS-01
+  validation. Multiple DNS provider configurations can be saved (including
+  several Cloudflare tokens or accounts) across Cloudflare, DigitalOcean,
+  Hetzner, DuckDNS, Linode, Gandi, Namecheap, Google Cloud DNS, and Route 53.
 - Route descriptions so services remain identifiable months later.
 - Live metrics at `/metrics` and connection-log search.
 

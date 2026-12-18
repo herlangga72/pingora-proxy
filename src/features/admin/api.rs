@@ -5,7 +5,7 @@ use crate::features::proxy::cache;
 use crate::features::proxy::compress;
 use crate::features::proxy::obs::search_connections;
 use crate::features::proxy::s3::{self, S3Cache, S3CacheConfig};
-use crate::features::{docker, terminal, wireguard};
+use crate::features::{certs, docker, terminal, wireguard};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
@@ -1395,6 +1395,43 @@ pub async fn handle_admin(
         return send_response(session, 400, "text/plain", "Invalid host", &[]).await;
     }
 
+    if path == "/api/dns-configs" && method == "GET" {
+        let data =
+            serde_json::to_string(&certs::list_public()).unwrap_or_else(|_| "[]".to_string());
+        return send_response(session, 200, "application/json", data, &[]).await;
+    }
+
+    if path == "/api/dns-configs" && method == "POST" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        let _lock = write_lock.lock().await;
+        return match certs::upsert(&value) {
+            Ok(config) => {
+                send_response(session, 200, "application/json", config.to_string(), &[]).await
+            }
+            Err(error) => send_response(session, 400, "text/plain", error, &[]).await,
+        };
+    }
+
+    if path == "/api/dns-configs" && method == "DELETE" {
+        let Some(body_buf) = read_admin_body(session).await? else {
+            return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body_buf) else {
+            return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
+        };
+        let id = value["id"].as_str().unwrap_or("").trim();
+        let _lock = write_lock.lock().await;
+        return match certs::remove(id) {
+            Ok(()) => send_response(session, 200, "application/json", r#"{"ok":true}"#, &[]).await,
+            Err(error) => send_response(session, 404, "text/plain", error, &[]).await,
+        };
+    }
+
     if path == "/api/certs/issue" && method == "POST" {
         let Some(body_buf) = read_admin_body(session).await? else {
             return send_response(session, 413, "text/plain", "Payload Too Large", &[]).await;
@@ -1404,93 +1441,85 @@ pub async fn handle_admin(
             let email = val["email"].as_str().unwrap_or("").trim();
             let dns_provider = val["dns_provider"].as_str().unwrap_or("").trim();
             let dns_token = val["dns_token"].as_str().unwrap_or("").trim();
-            if domain.is_empty() || !email.contains('@') {
+            let method = val["method"].as_str().unwrap_or("auto").trim();
+            let dns_config_id = val["dns_config_id"].as_str().unwrap_or("").trim();
+            let webroot = val["webroot"].as_str().unwrap_or("/var/www/certbot").trim();
+            let webroot = if webroot.is_empty() {
+                "/var/www/certbot"
+            } else {
+                webroot
+            };
+            if !certs::valid_domain(domain) || !email.contains('@') {
                 return send_response(session, 400, "text/plain", "Invalid domain or email", &[])
                     .await;
             }
-            let domain_owned = domain.to_string();
-            let email_owned = email.to_string();
-            let provider_owned = dns_provider.to_string();
-            let token_owned = dns_token.to_string();
-
-            let ok = tokio::task::spawn_blocking(move || {
-                if domain_owned.contains('*') {
-                    let creds_path = "/tmp/pingora-dns-creds.ini";
-                    let creds_body = match provider_owned.as_str() {
-                        "cloudflare" => format!("dns_cloudflare_api_token = {}\n", token_owned),
-                        "digitalocean" => format!("dns_digitalocean_token = {}\n", token_owned),
-                        _ => return false,
-                    };
-                    let _ = std::fs::write(creds_path, creds_body);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            creds_path,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
-                    }
-                    let plugin_flag = format!("--dns-{}", provider_owned);
-                    let creds_flag = format!("--dns-{}-credentials", provider_owned);
-                    let res = std::process::Command::new("certbot")
-                        .args([
-                            "certonly",
-                            &plugin_flag,
-                            &creds_flag,
-                            creds_path,
-                            "-d",
-                            &domain_owned,
-                            "-m",
-                            &email_owned,
-                            "--agree-tos",
-                            "--non-interactive",
-                        ])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-                    let _ = std::fs::remove_file(creds_path);
-                    res
-                } else {
-                    let _ = std::fs::create_dir_all("/var/www/certbot/.well-known/acme-challenge");
-                    std::process::Command::new("certbot")
-                        .args([
-                            "certonly",
-                            "--webroot",
-                            "-w",
-                            "/var/www/certbot",
-                            "-d",
-                            &domain_owned,
-                            "-m",
-                            &email_owned,
-                            "--agree-tos",
-                            "--non-interactive",
-                        ])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false)
-                }
-            })
-            .await
-            .unwrap_or(false);
-            if ok {
-                let clean = domain.trim_start_matches("*.");
-                let entry = CertEntry {
-                    pattern: domain.to_string(),
-                    cert_path: format!("/etc/letsencrypt/live/{}/fullchain.pem", clean),
-                    key_path: format!("/etc/letsencrypt/live/{}/privkey.pem", clean),
-                };
-                let mut certs: Vec<CertEntry> = load_certs(db);
-                certs.retain(|c| c.pattern != entry.pattern);
-                certs.push(entry);
-                crate::core::store::persist_certs(
-                    db,
-                    std::path::Path::new("/etc/pingora-proxy/certs.json"),
-                    &certs,
-                );
-                return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
+            if !webroot.starts_with('/') || webroot.contains('\n') {
+                return send_response(session, 400, "text/plain", "Invalid webroot path", &[])
                     .await;
             }
-            return send_response(session, 500, "text/plain", "certbot failed", &[]).await;
+            if !matches!(method, "" | "auto" | "webroot" | "standalone" | "dns") {
+                return send_response(
+                    session,
+                    400,
+                    "text/plain",
+                    "Unsupported validation method",
+                    &[],
+                )
+                .await;
+            }
+            let domain_owned = domain.to_string();
+            let email_owned = email.to_string();
+            let method_owned = method.to_string();
+            let config_id_owned = dns_config_id.to_string();
+            let webroot_owned = webroot.to_string();
+            let legacy = serde_json::json!({
+                "dns_provider": dns_provider,
+                "dns_token": dns_token,
+                "dns_email": val["dns_email"].as_str().unwrap_or(""),
+                "dns_api_key": val["dns_api_key"].as_str().unwrap_or("")
+            });
+
+            let result = tokio::task::spawn_blocking(move || {
+                let dns = if !config_id_owned.is_empty() {
+                    Some(certs::find(&config_id_owned)?)
+                } else if !legacy["dns_provider"].as_str().unwrap_or("").is_empty() {
+                    Some(certs::from_legacy(&legacy)?)
+                } else {
+                    None
+                };
+                certs::issue_certificate(
+                    &domain_owned,
+                    &email_owned,
+                    &method_owned,
+                    dns.as_ref(),
+                    &webroot_owned,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| Err("certificate job failed".to_string()));
+            match result {
+                Err(error) => {
+                    return send_response(session, 500, "text/plain", error, &[]).await;
+                }
+                Ok(()) => {
+                    let (cert_path, key_path) = certs::cert_paths(domain);
+                    let entry = CertEntry {
+                        pattern: domain.to_string(),
+                        cert_path,
+                        key_path,
+                    };
+                    let mut certs: Vec<CertEntry> = load_certs(db);
+                    certs.retain(|c| c.pattern != entry.pattern);
+                    certs.push(entry);
+                    crate::core::store::persist_certs(
+                        db,
+                        std::path::Path::new("/etc/pingora-proxy/certs.json"),
+                        &certs,
+                    );
+                    return send_response(session, 200, "application/json", r#"{"ok":true}"#, &[])
+                        .await;
+                }
+            }
         }
         return send_response(session, 400, "text/plain", "Invalid JSON", &[]).await;
     }
