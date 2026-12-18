@@ -3,6 +3,8 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
 
+mod kiri_api;
+
 const CLI_ENV: &str = "PINGORA_CONTAINER_CLI";
 
 #[derive(Clone)]
@@ -311,6 +313,16 @@ fn run_for(remote: Option<&Target>, args: &[&str]) -> Result<String, String> {
     run_for_cli(remote, args).map(|(output, _)| output)
 }
 
+/// When only Kiri is installed (no Docker CLI), talk to Kiri's Docker Engine
+/// API over its Unix socket directly. The `kiri` wrapper itself needs a Docker
+/// CLI on PATH and fails with "no docker CLI found" otherwise.
+fn use_kiri_api(remote: Option<&Target>) -> bool {
+    remote.is_none()
+        && configured_cli().is_none()
+        && !binary_exists("docker")
+        && kiri_api::available()
+}
+
 pub fn list() -> Value {
     list_for(None)
 }
@@ -320,6 +332,9 @@ pub fn list_ssh(target: &Target) -> Value {
 }
 
 fn list_for(remote: Option<&Target>) -> Value {
+    if use_kiri_api(remote) {
+        return kiri_api::list();
+    }
     match run_for_cli(
         remote,
         &["ps", "-a", "--no-trunc", "--format", "{{json .}}"],
@@ -420,6 +435,9 @@ pub fn action_ssh(target: &Target, value: &Value) -> Result<Value, String> {
 }
 
 fn action_for(remote: Option<&Target>, value: &Value) -> Result<Value, String> {
+    if use_kiri_api(remote) {
+        return kiri_api::action(value);
+    }
     let id = value["id"].as_str().unwrap_or("").trim();
     let action = value["action"].as_str().unwrap_or("").trim();
     if !valid_target(id) {
@@ -542,6 +560,9 @@ pub fn logs_ssh(target: &Target, value: &Value) -> Result<Value, String> {
 }
 
 fn logs_for(remote: Option<&Target>, value: &Value) -> Result<Value, String> {
+    if use_kiri_api(remote) {
+        return kiri_api::logs(value);
+    }
     let id = value["id"].as_str().unwrap_or("").trim();
     if !valid_target(id) {
         return Err("invalid container id or name".to_string());

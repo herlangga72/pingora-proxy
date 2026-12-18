@@ -91,8 +91,9 @@ flowchart LR
   of raw keys.
 - **Docker / Kiri:** list containers, start/stop/restart/pause/unpause, update
   memory/CPU/PID limits and restart policy, and tail logs. Uses the `docker`
-  CLI or falls back to Kiri's Docker-compatible `kiri` CLI; set
-  `PINGORA_CONTAINER_CLI` to force one explicitly.
+  CLI, points it at Kiri's socket, or talks to Kiri's Docker Engine API
+  directly when no Docker CLI is installed; set `PINGORA_CONTAINER_CLI` to
+  force one explicitly.
 - **Terminal:** xterm.js PTY sessions on the control plane, a node agent, or a
   WireGuard peer.
 
