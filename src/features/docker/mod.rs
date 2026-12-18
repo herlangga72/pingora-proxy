@@ -2,9 +2,15 @@ use crate::features::nodes::ssh::Target;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
-use std::sync::OnceLock;
 
 const CLI_ENV: &str = "PINGORA_CONTAINER_CLI";
+
+#[derive(Clone)]
+struct Cli {
+    bin: String,
+    envs: Vec<(&'static str, String)>,
+    label: &'static str,
+}
 
 fn binary_exists(name: &str) -> bool {
     if name.contains('/') || name.contains('\\') {
@@ -27,20 +33,11 @@ fn configured_cli() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Kiri exposes a Docker-compatible CLI and socket. Prefer it when the host is
-/// clearly running Kiri, so containers managed by the Kiri daemon are visible
-/// even if Docker Desktop/Engine is not installed or not running.
-fn kiri_is_active() -> bool {
-    for key in ["DOCKER_HOST", "KIRI_SOCKET"] {
-        if let Ok(value) = std::env::var(key) {
-            if value.to_ascii_lowercase().contains("kiri") {
-                return true;
-            }
-        }
-    }
-    if let Ok(context) = std::env::var("DOCKER_CONTEXT") {
-        if context.eq_ignore_ascii_case("kiri") {
-            return true;
+fn kiri_socket() -> Option<String> {
+    if let Ok(socket) = std::env::var("KIRI_SOCKET") {
+        let socket = socket.trim();
+        if !socket.is_empty() {
+            return Some(socket.to_string());
         }
     }
     let mut sockets = vec!["/run/kiri/docker.sock".to_string()];
@@ -52,64 +49,185 @@ fn kiri_is_active() -> bool {
                 .to_string(),
         );
     }
-    let kiri_socket = sockets.iter().any(|path| Path::new(path).exists());
-    let default_socket = Path::new("/var/run/docker.sock");
-    if kiri_socket && !default_socket.exists() {
-        return true;
-    }
-    if let Ok(target) = std::fs::read_link(default_socket) {
-        if target
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("kiri")
-        {
-            return true;
-        }
-    }
-    if let Ok(output) = Command::new("docker").args(["context", "show"]).output() {
-        if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "kiri" {
-            return true;
-        }
-    }
-    kiri_socket
+    sockets.into_iter().find(|path| Path::new(path).exists())
 }
 
-fn auto_cli() -> &'static str {
-    static SELECTED: OnceLock<&'static str> = OnceLock::new();
-    *SELECTED.get_or_init(|| {
-        let docker = binary_exists("docker");
-        let kiri = binary_exists("kiri");
-        if !docker && kiri {
-            return "kiri";
-        }
-        if docker && kiri && kiri_is_active() {
-            return "kiri";
-        }
-        "docker"
-    })
+fn docker_context() -> Option<String> {
+    let output = Command::new("docker")
+        .args(["context", "show"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let context = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if context.is_empty() {
+        None
+    } else {
+        Some(context)
+    }
 }
 
-fn cli_name(remote: Option<&Target>) -> String {
+/// Kiri serves the Docker Engine API on its own socket. Point the ordinary
+/// `docker` CLI at that socket instead of invoking the `kiri` wrapper, which
+/// requires Kiri's bundled Docker CLI to be installed on PATH.
+fn kiri_target() -> Option<Cli> {
+    if let Ok(host) = std::env::var("DOCKER_HOST") {
+        let host = host.trim();
+        if !host.is_empty() {
+            return host.to_ascii_lowercase().contains("kiri").then(|| Cli {
+                bin: "docker".to_string(),
+                envs: Vec::new(),
+                label: "kiri",
+            });
+        }
+    }
+    if let Ok(context) = std::env::var("DOCKER_CONTEXT") {
+        let context = context.trim();
+        if !context.is_empty() {
+            return context.eq_ignore_ascii_case("kiri").then(|| Cli {
+                bin: "docker".to_string(),
+                envs: Vec::new(),
+                label: "kiri",
+            });
+        }
+    }
+    if let Ok(socket) = std::env::var("KIRI_SOCKET") {
+        let socket = socket.trim();
+        if !socket.is_empty() {
+            return Some(Cli {
+                bin: "docker".to_string(),
+                envs: vec![("DOCKER_HOST", format!("unix://{socket}"))],
+                label: "kiri",
+            });
+        }
+    }
+    if let Some(socket) = kiri_socket() {
+        return Some(Cli {
+            bin: "docker".to_string(),
+            envs: vec![("DOCKER_HOST", format!("unix://{socket}"))],
+            label: "kiri",
+        });
+    }
+    let kiri_present = binary_exists("kiri")
+        || Path::new("/run/kiri").exists()
+        || std::env::var_os("HOME")
+            .map(|home| Path::new(&home).join(".kiri").exists())
+            .unwrap_or(false);
+    if kiri_present {
+        if let Some(context) = docker_context() {
+            if context == "kiri" {
+                return Some(Cli {
+                    bin: "docker".to_string(),
+                    envs: Vec::new(),
+                    label: "kiri",
+                });
+            }
+        }
+    }
+    None
+}
+
+fn primary_cli(remote: Option<&Target>) -> Cli {
     if let Some(configured) = configured_cli() {
-        return configured;
+        let label = if configured.to_ascii_lowercase().contains("kiri") {
+            "kiri"
+        } else {
+            "docker"
+        };
+        return Cli {
+            bin: configured,
+            envs: Vec::new(),
+            label,
+        };
     }
-    // Over SSH we cannot cheaply inspect the remote host; try Docker first and
-    // fall back to Kiri if that command is missing or its daemon is unreachable.
+    // Over SSH we cannot inspect the remote host cheaply; try Docker first and
+    // fall back to Kiri's socket or CLI if that command cannot connect.
     if remote.is_some() {
-        return "docker".to_string();
+        return Cli {
+            bin: "docker".to_string(),
+            envs: Vec::new(),
+            label: "docker",
+        };
     }
-    auto_cli().to_string()
+    if binary_exists("docker") {
+        if let Some(target) = kiri_target() {
+            return target;
+        }
+        return Cli {
+            bin: "docker".to_string(),
+            envs: Vec::new(),
+            label: "docker",
+        };
+    }
+    if binary_exists("kiri") {
+        return Cli {
+            bin: "kiri".to_string(),
+            envs: Vec::new(),
+            label: "kiri",
+        };
+    }
+    Cli {
+        bin: "docker".to_string(),
+        envs: Vec::new(),
+        label: "docker",
+    }
 }
 
-fn fallback_cli(remote: Option<&Target>, current: &str) -> Option<String> {
+fn fallback_targets(remote: Option<&Target>, primary: &Cli) -> Vec<Cli> {
     if configured_cli().is_some() {
-        return None;
+        return Vec::new();
     }
-    let other = if current == "kiri" { "docker" } else { "kiri" };
-    if remote.is_none() && !binary_exists(other) {
-        return None;
+    let mut targets = Vec::new();
+    if remote.is_some() {
+        if primary.bin == "docker" && primary.envs.is_empty() {
+            targets.push(Cli {
+                bin: "docker".to_string(),
+                envs: vec![("DOCKER_HOST", "unix:///run/kiri/docker.sock".to_string())],
+                label: "kiri",
+            });
+            targets.push(Cli {
+                bin: "kiri".to_string(),
+                envs: Vec::new(),
+                label: "kiri",
+            });
+        } else if primary.bin == "kiri" {
+            targets.push(Cli {
+                bin: "docker".to_string(),
+                envs: Vec::new(),
+                label: "docker",
+            });
+        }
+        return targets;
     }
-    Some(other.to_string())
+    if binary_exists("docker") {
+        if let Some(socket) = kiri_socket() {
+            let candidate = Cli {
+                bin: "docker".to_string(),
+                envs: vec![("DOCKER_HOST", format!("unix://{socket}"))],
+                label: "kiri",
+            };
+            if candidate.bin != primary.bin || candidate.envs != primary.envs {
+                targets.push(candidate);
+            }
+        }
+        let plain = Cli {
+            bin: "docker".to_string(),
+            envs: Vec::new(),
+            label: "docker",
+        };
+        if plain.bin != primary.bin || plain.envs != primary.envs {
+            targets.push(plain);
+        }
+    }
+    if binary_exists("kiri") && primary.bin != "kiri" {
+        targets.push(Cli {
+            bin: "kiri".to_string(),
+            envs: Vec::new(),
+            label: "kiri",
+        });
+    }
+    targets
 }
 
 fn is_connection_error(error: &str) -> bool {
@@ -124,6 +242,8 @@ fn is_connection_error(error: &str) -> bool {
         "docker: not found",
         "kiri: not found",
         "command not found",
+        "no docker cli found",
+        "open kiri once",
         "no such file or directory",
         "permission denied",
     ]
@@ -131,16 +251,28 @@ fn is_connection_error(error: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn run_bin(remote: Option<&Target>, bin: &str, args: &[&str]) -> Result<String, String> {
+fn run_bin(remote: Option<&Target>, cli: &Cli, args: &[&str]) -> Result<String, String> {
     if let Some(target) = remote {
-        let mut command = vec![bin];
-        command.extend_from_slice(args);
-        return target.run(&command);
+        let mut command = Vec::new();
+        if !cli.envs.is_empty() {
+            command.push("env".to_string());
+            for (key, value) in &cli.envs {
+                command.push(format!("{key}={value}"));
+            }
+        }
+        command.push(cli.bin.clone());
+        command.extend(args.iter().map(|arg| arg.to_string()));
+        let refs: Vec<&str> = command.iter().map(String::as_str).collect();
+        return target.run(&refs);
     }
-    let output = Command::new(bin)
+    let mut command = Command::new(&cli.bin);
+    for (key, value) in &cli.envs {
+        command.env(key, value);
+    }
+    let output = command
         .args(args)
         .output()
-        .map_err(|e| format!("cannot run {bin}: {e}"))?;
+        .map_err(|e| format!("cannot run {}: {e}", cli.bin))?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stderr.trim().is_empty() {
@@ -152,21 +284,21 @@ fn run_bin(remote: Option<&Target>, bin: &str, args: &[&str]) -> Result<String, 
     if output.status.success() {
         Ok(text)
     } else if text.trim().is_empty() {
-        Err(format!("{bin} command failed"))
+        Err(format!("{} command failed", cli.bin))
     } else {
         Err(text.trim().to_string())
     }
 }
 
 fn run_for_cli(remote: Option<&Target>, args: &[&str]) -> Result<(String, String), String> {
-    let primary = cli_name(remote);
+    let primary = primary_cli(remote);
     match run_bin(remote, &primary, args) {
-        Ok(output) => Ok((output, primary)),
+        Ok(output) => Ok((output, primary.label.to_string())),
         Err(error) => {
             if is_connection_error(&error) {
-                if let Some(fallback) = fallback_cli(remote, &primary) {
-                    if let Ok(output) = run_bin(remote, &fallback, args) {
-                        return Ok((output, fallback));
+                for candidate in fallback_targets(remote, &primary) {
+                    if let Ok(output) = run_bin(remote, &candidate, args) {
+                        return Ok((output, candidate.label.to_string()));
                     }
                 }
             }
@@ -228,7 +360,7 @@ fn list_for(remote: Option<&Target>) -> Value {
         }
         Err(error) => json!({
             "available": false,
-            "runtime": cli_name(remote),
+            "runtime": primary_cli(remote).label,
             "containers": [],
             "error": error
         }),
